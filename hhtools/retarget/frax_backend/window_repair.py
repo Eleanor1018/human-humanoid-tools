@@ -35,6 +35,11 @@ DEFAULT_DETECT_MPS3 = 1350.0
 DEFAULT_DETECT_DEG_PER_S3 = 270_000.0
 GUARD_TOL = 1e-4  # 0.1 mm / 0.1 mrad non-degradation tolerance
 JERK_TOL = 1e-4  # require strict peak link-jerk reduction
+STABLE_SUPPORT_CONF = 0.95  # minimum support confidence for active stance bounds
+SUPPORT_GAP_TOL = 2e-4  # 0.2 mm numerical tolerance on per-foot positive gap outside band
+SUPPORT_SLIP_TOL_MPS = 0.005  # 5 mm/s physical tolerance on added same-material-point slip
+_MAX_WINDOW_SUPPORT_SLIP_PAIRS = 40  # cap (step, foot) octagon blocks per window
+_SUPPORT_TAN_COST_WEIGHT = 10.0  # smooth tangential velocity fidelity weight (dimensionless)
 _MAX_KERNELS_PER_SOLVER = 8
 _MAX_SQP_PROGRAMS = 16
 
@@ -449,6 +454,72 @@ def _root_polytope_dirs() -> NDArray[np.float64]:
     return arr / np.linalg.norm(arr, axis=1, keepdims=True)
 
 
+def _xy_octagon_dirs() -> NDArray[np.float64]:
+    """8 unit directions approximating the 2D Euclidean disk (sec(pi/8) ~= 1.082)."""
+    c = math.sqrt(0.5)
+    return np.array(
+        [
+            [1.0, 0.0],
+            [-1.0, 0.0],
+            [0.0, 1.0],
+            [0.0, -1.0],
+            [c, c],
+            [c, -c],
+            [-c, c],
+            [-c, -c],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _support_masks_np(
+    side_indices: tuple[int, ...],
+    frames: dict[str, NDArray],
+    sl_start: int,
+    sl_stop: int,
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_], NDArray[np.bool_], bool]:
+    """Extract per-foot ``(stable_n, stable_t, is_flat, all_finite)`` masks."""
+    t_len = max(0, sl_stop - sl_start)
+    n_f = len(side_indices)
+    sides = list(side_indices)
+    if t_len == 0 or n_f == 0:
+        empty = np.zeros((t_len, n_f), dtype=bool)
+        return empty, empty, empty, True
+
+    if "support_mode" in frames:
+        mode_raw = np.asarray(frames["support_mode"][sl_start:sl_stop], dtype=np.float64)[:, sides]
+        if not np.all(np.isfinite(mode_raw)):
+            empty = np.zeros((t_len, n_f), dtype=bool)
+            return empty, empty, empty, False
+        mode = np.rint(mode_raw).astype(np.int64)
+        non_swing = mode != 0
+        is_flat = mode == 2
+    else:
+        non_swing = np.ones((t_len, n_f), dtype=bool)
+        is_flat = np.zeros((t_len, n_f), dtype=bool)
+
+    if "plant_w" in frames:
+        plant_w = np.asarray(frames["plant_w"][sl_start:sl_stop], dtype=np.float64)[:, sides]
+        if not np.all(np.isfinite(plant_w)):
+            empty = np.zeros((t_len, n_f), dtype=bool)
+            return empty, empty, empty, False
+        stable_n = non_swing & (plant_w >= STABLE_SUPPORT_CONF)
+    else:
+        stable_n = np.zeros((t_len, n_f), dtype=bool)
+
+    key = "support_tangent_w" if "support_tangent_w" in frames else "contact_w"
+    if key in frames:
+        contact_w = np.asarray(frames[key][sl_start:sl_stop], dtype=np.float64)[:, sides]
+        if not np.all(np.isfinite(contact_w)):
+            empty = np.zeros((t_len, n_f), dtype=bool)
+            return empty, empty, empty, False
+        stable_t = stable_n & (contact_w >= STABLE_SUPPORT_CONF)
+    else:
+        stable_t = np.zeros((t_len, n_f), dtype=bool)
+
+    return stable_n, stable_t, is_flat, True
+
+
 class _WindowRepairKernels:
     """Compiled per-solver detector, constraint guard, and batched window SQP."""
 
@@ -527,6 +598,7 @@ class _WindowRepairKernels:
         self.sfloors: list[FloorConstraint] = []
         self.sc: CapsuleSelfCollision | None = None
         self.ssc: SelfCollisionConstraint | None = None
+        self.support: Any | None = None
         self.root_cap_key: str | None = None
         unsupported: list[str] = []
 
@@ -574,6 +646,11 @@ class _WindowRepairKernels:
                     unsupported.append(f"duplicate:{cname}")
                 else:
                     self.ssc = c
+            elif cname == "SupportContactConstraint":
+                if self.support is not None:
+                    unsupported.append(f"duplicate:{cname}")
+                else:
+                    self.support = c
             else:
                 unsupported.append(cname)
 
@@ -726,11 +803,96 @@ class _WindowRepairKernels:
             else:
                 self.ssc = None
 
+        self.support_joint_idx: NDArray[np.int64] = np.zeros((0,), dtype=np.int64)
+        self.support_col: NDArray[np.int64] = np.zeros((0,), dtype=np.int64)
+        self.support_pts: NDArray[np.float64] = np.zeros((0, 3), dtype=np.float64)
+        self.support_slices: tuple[tuple[int, int], ...] = ()
+        self.support_side_indices: tuple[int, ...] = ()
+        self.support_floor_z: float = 0.0
+        self.support_band: float = 0.002
+        self.support_tangent_speed: float = 0.01
+        self.support_covered_by_pfloor: bool = False
+        self.support_foot_chains: NDArray[np.float64] = np.zeros((0, self.n_act), dtype=np.float64)
+        if self.support is not None:
+            try:
+                sup_j = np.asarray(self.support.joint_idx, dtype=np.int64).reshape(-1)
+                sup_p = np.asarray(self.support.points, dtype=np.float64).reshape(-1, 3)
+                raw_slices = tuple((int(s0), int(s1)) for s0, s1 in self.support.slices)
+                raw_sides = tuple(int(si) for si in self.support.side_indices)
+                floor_z = float(self.support.floor_z)
+                band = float(getattr(self.support, "band", 0.002))
+                tan_speed = float(getattr(self.support, "tangent_speed", 0.01))
+                has_sel = callable(getattr(self.support, "selected_with_fk", None))
+            except (AttributeError, TypeError, ValueError):
+                unsupported.append("SupportContactConstraint:invalid_spec")
+                self.support = None
+            else:
+                valid_dims = (
+                    has_sel
+                    and len(sup_j) == len(sup_p)
+                    and len(raw_slices) == len(raw_sides)
+                    and math.isfinite(floor_z)
+                    and math.isfinite(band)
+                    and band >= 0.0
+                    and math.isfinite(tan_speed)
+                    and tan_speed >= 0.0
+                    and all(0 <= s0 < s1 <= len(sup_j) for s0, s1 in raw_slices)
+                    and all(si in (0, 1) for si in raw_sides)
+                )
+                if not valid_dims:
+                    unsupported.append("SupportContactConstraint:invalid_spec")
+                    self.support = None
+                elif len(raw_slices) == 0:
+                    self.support = None
+                elif not all(int(j) in col for j in sup_j.tolist()):
+                    unsupported.append("SupportContactConstraint:unmapped_joint")
+                    self.support = None
+                else:
+                    self.support_joint_idx = sup_j
+                    self.support_col = np.array(
+                        [col[int(j)] for j in sup_j.tolist()], dtype=np.int64
+                    )
+                    self.support_pts = sup_p
+                    self.support_slices = raw_slices
+                    self.support_side_indices = raw_sides
+                    self.support_floor_z = floor_z
+                    self.support_band = band
+                    self.support_tangent_speed = tan_speed
+                    # Track actuated chains per foot so pelvis pops retain stance-leg DOFs.
+                    foot_chains: list[NDArray[np.float64]] = []
+                    for s0, s1 in raw_slices:
+                        fc = np.zeros((self.n_act,), dtype=np.float64)
+                        for j_pt in sup_j[s0:s1].tolist():
+                            fc = np.maximum(fc, self.chain_of_link[col[int(j_pt)]])
+                        foot_chains.append(fc)
+                    self.support_foot_chains = np.stack(foot_chains, axis=0)
+                    # Avoid duplicating lower-bound floor rows when PointFloorConstraint matches.
+                    if (
+                        self.pfloor is not None
+                        and abs(self.support_floor_z - self.pfloor_margin) <= 1e-9
+                    ):
+                        pf_by_j = {jv_i: pts for jv_i, _, pts in self.foot_groups}
+                        covered = True
+                        for j_pt, pt in zip(sup_j.tolist(), sup_p, strict=True):
+                            pts_pf = pf_by_j.get(int(j_pt))
+                            if pts_pf is None or not np.any(
+                                np.linalg.norm(pts_pf - pt[None, :], axis=1) <= 1e-9
+                            ):
+                                covered = False
+                                break
+                        self.support_covered_by_pfloor = covered
+
         self.unsupported_constraints: tuple[str, ...] = tuple(unsupported)
+        self.has_support = self.support is not None
         self.has_pfloor = bool(self.foot_groups)
         self.has_bfloor = self.bfloor is not None and len(self.body_col) > 0
         self.has_sfloor = len(self.sfloor_idxs) > 0
-        self.has_floor = self.has_pfloor or self.has_bfloor or self.has_sfloor
+        self.has_floor = (
+            self.has_pfloor
+            or self.has_bfloor
+            or self.has_sfloor
+            or (self.has_support and not self.support_covered_by_pfloor)
+        )
         self.has_sc = self.sc is not None
         self.has_ssc = self.ssc is not None
 
@@ -745,6 +907,8 @@ class _WindowRepairKernels:
             self.keys.append("floor_body")
         if self.has_sfloor:
             self.keys.append("floor_spheres")
+        if self.has_support:
+            self.keys.append("support_floor")
 
         link_j_jax = jnp.asarray(self.link_joints, dtype=jnp.int32)
         self._poses_fn = jax.jit(
@@ -807,6 +971,32 @@ class _WindowRepairKernels:
                 )
         return val
 
+    def _support_points_world_np(self, tf: NDArray[np.float64]) -> NDArray[np.float64]:
+        """World 3D positions ``(T, N, 3)`` of all support contact points."""
+        t = tf[:, self.support_col]
+        return t[..., :3, 3] + np.einsum("tnab,nb->tna", t[..., :3, :3], self.support_pts)
+
+    def _support_foot_gaps_np(self, support_floor: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Actual per-foot minimum gap ``(T, F)`` above ``support_floor_z``."""
+        return np.stack(
+            [support_floor[:, s0:s1].min(axis=1) for s0, s1 in self.support_slices],
+            axis=1,
+        )
+
+    def _support_step_disp_np(
+        self, tf: NDArray[np.float64]
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Per-step midpoint z ``(T-1, N)`` and same-material-point XY step ``(T-1, N)``."""
+        n_pts = len(self.support_joint_idx)
+        if len(tf) <= 1 or n_pts == 0:
+            empty = np.zeros((0, n_pts), dtype=np.float64)
+            return empty, empty
+        pw = self._support_points_world_np(tf)
+        z_rel = pw[:, :, 2] - self.support_floor_z
+        z_step = 0.5 * (z_rel[:-1] + z_rel[1:])
+        disp_xy = np.linalg.norm(pw[1:, :, :2] - pw[:-1, :, :2], axis=-1)
+        return z_step, disp_xy
+
     def values_np(
         self,
         tf: NDArray[np.float64],
@@ -850,6 +1040,9 @@ class _WindowRepairKernels:
             out["sc_spheres"] = _chunked(
                 lambda x: {"v": self._ssc_fn(x)}, np.asarray(q, dtype=np.float64), chunk
             )["v"]
+        if self.has_support:
+            pw_sup = self._support_points_world_np(tf)
+            out["support_floor"] = pw_sup[:, :, 2] - self.support_floor_z
         return out
 
     def values(self, q: NDArray[np.float64]) -> dict[str, NDArray[np.float64]]:
@@ -926,6 +1119,7 @@ class _WindowRepairKernels:
         slack_pf: Any,
         slack_bf: Any,
         slack_sf: Any,
+        slack_sup_fl: Any = None,
     ) -> tuple[Any, Any]:
         import jax
         import jax.numpy as jnp
@@ -999,6 +1193,29 @@ class _WindowRepairKernels:
             gs.append(-j_sf[:, 2, :])
             hs.append(h_sel)
 
+        if self.has_support and not self.support_covered_by_pfloor:
+            sup_j_all = jnp.asarray(self.support_joint_idx, dtype=jnp.int32)
+            sup_p_all = jnp.asarray(self.support_pts, dtype=tfs.dtype)
+            sl_sup_arr = (
+                slack_sup_fl
+                if slack_sup_fl is not None
+                else jnp.zeros((len(self.support_joint_idx),), dtype=tfs.dtype)
+            )
+            for s0, s1 in self.support_slices:
+                n_pts = s1 - s0
+                j_sl = sup_j_all[s0:s1]
+                p_sl = sup_p_all[s0:s1]
+                tfs_s = tfs[j_sl]
+                r_off_all = jnp.einsum("pab,pb->pa", tfs_s[:, :3, :3], p_sl)
+                pw = tfs_s[:, :3, 3] + r_off_all
+                hf = pw[:, 2] - self.support_floor_z + sl_sup_arr[s0:s1]
+                k_eff = min(int(k_rows), n_pts)
+                _, ik = jax.lax.top_k((-hf).astype(jnp.float32), k_eff)
+                j_sel_p = j_sl[ik]
+                j_mat = point_jacobians(jv[j_sel_p], jw[j_sel_p], r_off_all[ik])
+                gs.append(-j_mat[:, 2, :])
+                hs.append(hf[ik])
+
         if not gs:
             return jnp.zeros((0, self.nv), dtype=tfs.dtype), jnp.zeros((0,), dtype=tfs.dtype)
         # Interleave tightest-first rows round-robin across foot/body/sphere groups so tied
@@ -1027,7 +1244,12 @@ class _WindowRepairKernels:
         n_f = sum(min(int(k_rows), len(pts)) for _, _, pts in self.foot_groups)
         n_b = min(int(k_rows), len(self.body_col)) if self.has_bfloor else 0
         n_s = min(int(k_rows), len(self.sfloor_idxs)) if self.has_sfloor else 0
-        return n_f + n_b + n_s
+        n_sup = (
+            sum(min(int(k_rows), s1 - s0) for s0, s1 in self.support_slices)
+            if (self.has_support and not self.support_covered_by_pfloor)
+            else 0
+        )
+        return n_f + n_b + n_s + n_sup
 
     def _violation_frame_jax(
         self,
@@ -1185,6 +1407,38 @@ class _WindowRepairKernels:
         sel_active = ctx + active_local
         basis_active_j = jnp.asarray(basis[active_local], dtype=jnp.float64)
 
+        has_sup = self.has_support
+        n_sup_f = len(self.support_slices)
+        sup_floor_z = float(self.support_floor_z)
+        sup_band = float(self.support_band)
+        has_sup_up = has_sup and n_active > 0
+        if has_sup:
+            from frax.utils.spatial_utils import point_jacobians
+
+            sup_j_idx = jnp.asarray(self.support_joint_idx, dtype=jnp.int32)
+            sup_pts_j = jnp.asarray(self.support_pts, dtype=jnp.float64)
+            sup_sides_j = jnp.asarray(self.support_side_indices, dtype=jnp.int32)
+            active_steps = np.flatnonzero(
+                np.any(xb[:-1] != 0.0, axis=1) | np.any(xb[1:] != 0.0, axis=1)
+            )
+            n_active_steps = int(len(active_steps))
+            active_steps_j = jnp.asarray(active_steps, dtype=jnp.int32)
+            k_tan_pairs = (
+                min(_MAX_WINDOW_SUPPORT_SLIP_PAIRS, n_active_steps * n_sup_f)
+                if n_active_steps > 0
+                else 0
+            )
+            oct_dirs_j = jnp.asarray(_xy_octagon_dirs(), dtype=jnp.float64)
+        else:
+            point_jacobians = None
+            sup_j_idx = None
+            sup_pts_j = None
+            sup_sides_j = None
+            n_active_steps = 0
+            active_steps_j = None
+            k_tan_pairs = 0
+            oct_dirs_j = None
+
         def frame_terms(
             q: Any,
             ref: dict[str, Any],
@@ -1197,6 +1451,8 @@ class _WindowRepairKernels:
             sl_pf_f: Any,
             sl_bf_f: Any,
             sl_sf_f: Any,
+            sl_sup_fl_f: Any = None,
+            sl_sup_gap_f: Any = None,
         ) -> dict[str, Any]:
             tfs = robot.joint_to_world_transforms(q)
             jv, jw = robot._joint_jacobians(tfs)
@@ -1258,7 +1514,9 @@ class _WindowRepairKernels:
             gs: list[Any] = []
             hs: list[Any] = []
             if k_fl > 0:
-                gf, hf = self._floor_rows_jax(tfs, jv, jw, s.floor_rows, sl_pf_f, sl_bf_f, sl_sf_f)
+                gf, hf = self._floor_rows_jax(
+                    tfs, jv, jw, s.floor_rows, sl_pf_f, sl_bf_f, sl_sf_f, sl_sup_fl_f
+                )
                 gs.append(gf @ e_sel.T)
                 hs.append(hf - 1e-3 * s.qp_margin_mm)
             if k_sc > 0:
@@ -1293,7 +1551,7 @@ class _WindowRepairKernels:
 
             g_all = jnp.concatenate(gs, axis=0) if gs else jnp.zeros((0, m), dtype=q.dtype)
             h_all = jnp.concatenate(hs, axis=0) if hs else jnp.zeros((0,), dtype=q.dtype)
-            return {
+            out_ft: dict[str, Any] = {
                 "H": h_mat,
                 "g": g_vec,
                 "track": track_val,
@@ -1302,8 +1560,47 @@ class _WindowRepairKernels:
                 "G": g_all,
                 "h": h_all,
             }
+            if has_sup:
+                assert self.support is not None
+                assert point_jacobians is not None
+                sup_gap, sup_jac, sup_wn, sup_wt = self.support.selected_with_fk(tfs, jv, jw, ref)
+                sup_gap = jnp.asarray(sup_gap, dtype=q.dtype).reshape(n_sup_f)
+                sup_jac = jnp.asarray(sup_jac, dtype=q.dtype).reshape(n_sup_f, 3, nv)
+                sup_wn = jnp.asarray(sup_wn, dtype=q.dtype).reshape(n_sup_f)
+                sup_wt = jnp.asarray(sup_wt, dtype=q.dtype).reshape(n_sup_f)
+                if "support_mode" in ref:
+                    sup_mode_f = jnp.rint(jnp.asarray(ref["support_mode"], dtype=q.dtype)).astype(
+                        jnp.int32
+                    )[sup_sides_j]
+                    non_swing_f = sup_mode_f != 0
+                    is_flat_f = sup_mode_f == 2
+                else:
+                    non_swing_f = jnp.ones((n_sup_f,), dtype=jnp.bool_)
+                    is_flat_f = jnp.zeros((n_sup_f,), dtype=jnp.bool_)
+                stable_n_f = non_swing_f & (sup_wn >= STABLE_SUPPORT_CONF)
+                wt_eff_f = jnp.where(non_swing_f, jnp.clip(sup_wt, 0.0, 1.0), 0.0)
+                stable_t_f = stable_n_f & (wt_eff_f >= STABLE_SUPPORT_CONF)
 
-        def run(
+                # Fixed linearized normal gap upper rows: J_z dx <= max(band, base_gap) - gap.
+                g_sup_up_raw = sup_jac[:, 2, :] @ e_sel.T
+                h_sup_up_raw = (sup_band + sl_sup_gap_f) - sup_gap
+                out_ft["G_sup_up"] = jnp.where(stable_n_f[:, None], g_sup_up_raw, 0.0)
+                out_ft["h_sup_up"] = jnp.where(
+                    stable_n_f, h_sup_up_raw, jnp.asarray(1e6, dtype=q.dtype)
+                )
+                out_ft["sup_wt_eff"] = wt_eff_f
+                out_ft["sup_J_xy_full"] = sup_jac[:, :2, :]
+                out_ft["sup_stable_t"] = stable_t_f
+                out_ft["sup_is_flat"] = is_flat_f
+
+                tfs_sup = tfs[sup_j_idx]
+                r_sup_w = jnp.einsum("nab,nb->na", tfs_sup[:, :3, :3], sup_pts_j)
+                out_ft["pw_sup"] = tfs_sup[:, :3, 3] + r_sup_w
+                j_sup_3d = point_jacobians(jv[sup_j_idx], jw[sup_j_idx], r_sup_w)
+                out_ft["J_sup_xy"] = jnp.einsum("ndv,mv->ndm", j_sup_3d[:, :2, :], e_sel)
+            return out_ft
+
+        def _run_impl(
             q_win: Any,
             refs: dict[str, Any],
             dt: Any,
@@ -1316,12 +1613,40 @@ class _WindowRepairKernels:
             root_cap_step: Any,
             j_sel: Any,
             pidx: Any,
+            slack_sup_fl: Any = None,
+            slack_sup_gap: Any = None,
+            cap_sup_slip: Any = None,
+            q_reference: Any = None,
         ) -> dict[str, Any]:
             if m_j > 0:
                 dof_ids = jnp.concatenate([jnp.arange(nf, dtype=jnp.int32), nf + j_sel])
             else:
                 dof_ids = jnp.arange(nf, dtype=jnp.int32)
             e_sel = jnp.eye(nv, dtype=q_win.dtype)[dof_ids]  # [m, nv]
+
+            if has_sup:
+                if "support_mode" in refs:
+                    sup_mode_w = jnp.rint(
+                        jnp.asarray(refs["support_mode"], dtype=q_win.dtype)
+                    ).astype(jnp.int32)[:, sup_sides_j]
+                    non_swing_w = sup_mode_w != 0
+                    is_flat_w = sup_mode_w == 2
+                else:
+                    non_swing_w = jnp.ones((length, n_sup_f), dtype=jnp.bool_)
+                    is_flat_w = jnp.zeros((length, n_sup_f), dtype=jnp.bool_)
+                if "plant_w" in refs:
+                    wn_w = jnp.asarray(refs["plant_w"], dtype=q_win.dtype)[:, sup_sides_j]
+                    stable_n_w = non_swing_w & (wn_w >= STABLE_SUPPORT_CONF)
+                else:
+                    stable_n_w = jnp.zeros((length, n_sup_f), dtype=jnp.bool_)
+                key = "support_tangent_w" if "support_tangent_w" in refs else "contact_w"
+                if key in refs:
+                    wt_w = jnp.asarray(refs[key], dtype=q_win.dtype)[:, sup_sides_j]
+                    stable_t_w = stable_n_w & (wt_w >= STABLE_SUPPORT_CONF)
+                else:
+                    stable_t_w = jnp.zeros((length, n_sup_f), dtype=jnp.bool_)
+                stable_t_step_w = stable_t_w[:-1] & stable_t_w[1:]
+                flat_step_w = is_flat_w[:-1] & is_flat_w[1:]
 
             def violation(qs: Any) -> Any:
                 v_frames = jax.vmap(
@@ -1336,13 +1661,59 @@ class _WindowRepairKernels:
                     slack_bf[sel_free],
                     slack_sf[sel_free],
                 )
-                return jnp.max(v_frames)
+                out = jnp.max(v_frames)
+                if has_sup:
+                    tfs_all = jax.vmap(robot.joint_to_world_transforms)(qs)
+                    tfs_s = tfs_all[:, sup_j_idx]
+                    pw_all = tfs_s[:, :, :3, 3] + jnp.einsum(
+                        "tnab,nb->tna", tfs_s[:, :, :3, :3], sup_pts_j
+                    )
+                    z_rel = pw_all[:, :, 2] - sup_floor_z
+                    z_free = z_rel[sel_free]
+                    # 1. Per-point support floor penetration on free frames.
+                    out = jnp.maximum(
+                        out, jnp.max(jnp.maximum(0.0, -z_free - slack_sup_fl[sel_free]))
+                    )
+                    # 2. Actual per-foot positive gap outside band during stable normal stance.
+                    d_foot = jnp.stack(
+                        [jnp.min(z_free[:, s0:s1], axis=1) for s0, s1 in self.support_slices],
+                        axis=1,
+                    )
+                    gap_excess = jnp.maximum(0.0, d_foot - sup_band) - slack_sup_gap[sel_free]
+                    gap_viol = jnp.max(
+                        jnp.where(stable_n_w[sel_free], jnp.maximum(0.0, gap_excess), 0.0)
+                    )
+                    out = jnp.maximum(out, jnp.maximum(0.0, gap_viol - 0.5 * GUARD_TOL))
+                    # 3. Same-material-point XY slip during stable tangential support.
+                    z_step = 0.5 * (z_rel[:-1] + z_rel[1:])
+                    dp_xy = pw_all[1:, :, :2] - pw_all[:-1, :, :2]
+                    disp_xy = jnp.sqrt(jnp.maximum(jnp.sum(dp_xy * dp_xy, axis=-1), 1e-18))
+                    slip_tol_m = jnp.maximum(SUPPORT_SLIP_TOL_MPS * dt, GUARD_TOL)
+                    v_slip_raw = jnp.zeros((), dtype=qs.dtype)
+                    for f_idx, (s0, s1) in enumerate(self.support_slices):
+                        zf = z_step[:, s0:s1]
+                        zmin = jnp.min(zf, axis=1, keepdims=True)
+                        thresh = jnp.where(
+                            flat_step_w[:, f_idx : f_idx + 1],
+                            max(0.5 * sup_band, 1e-4),
+                            1e-4,
+                        )
+                        pt_ok = zf <= (zmin + thresh)
+                        sv_f = jnp.where(
+                            stable_t_step_w[:, f_idx : f_idx + 1] & pt_ok,
+                            jnp.maximum(0.0, disp_xy[:, s0:s1] - cap_sup_slip[:, s0:s1]),
+                            0.0,
+                        )
+                        v_slip_raw = jnp.maximum(v_slip_raw, jnp.max(sv_f))
+                    out = jnp.maximum(out, jnp.maximum(0.0, v_slip_raw - 0.5 * slip_tol_m))
+                return out
 
             def one_iter(carry: Any, _: Any) -> tuple[Any, dict[str, Any]]:
                 q_cur, ws, v_cur = carry
+                sup_axes = (0, 0) if has_sup else (None, None)
                 ft = jax.vmap(
                     frame_terms,
-                    in_axes=(0, 0, None, None, None, None, 0, 0, 0, 0, 0),
+                    in_axes=(0, 0, None, None, None, None, 0, 0, 0, 0, 0, *sup_axes),
                 )(
                     q_cur,
                     refs,
@@ -1355,6 +1726,8 @@ class _WindowRepairKernels:
                     slack_pf,
                     slack_bf,
                     slack_sf,
+                    slack_sup_fl,
+                    slack_sup_gap,
                 )
                 dbar = jax.vmap(robot.difference)(q_cur[:-1], q_cur[1:])  # [L-1, nv]
 
@@ -1363,6 +1736,16 @@ class _WindowRepairKernels:
 
                 qv = ft["Qv"][1:]
                 bv_step = ft["bv"][1:]
+                if has_sup:
+                    # Smooth tangential velocity fidelity on steps where both frames have XY lock.
+                    wt_step = jnp.minimum(ft["sup_wt_eff"][:-1], ft["sup_wt_eff"][1:])
+                    w_tan_sc = jnp.sqrt(
+                        jnp.asarray(_SUPPORT_TAN_COST_WEIGHT * self.scale_sq, dtype=P.dtype)
+                    )
+                    wr_tan = (
+                        (w_tan_sc * wt_step)[:, :, None, None] * ft["sup_J_xy_full"][1:]
+                    ).reshape(n_steps, 2 * n_sup_f, nv)
+                    qv = qv + jnp.einsum("tki,tkj->tij", wr_tan, wr_tan)
                 if (
                     root_w > 0.0
                     and nf >= 3
@@ -1414,6 +1797,72 @@ class _WindowRepairKernels:
                             _, ik = jax.lax.top_k((-hk).astype(jnp.float32), int(r_win))
                             gsel.append(gk[ik])
                             hsel.append(hk[ik])
+
+                if has_sup_up:
+                    g_su = jnp.einsum(
+                        "trv,tk->trkv", ft["G_sup_up"][sel_active], basis_active_j
+                    ).reshape(-1, n_var)
+                    h_su = ft["h_sup_up"][sel_active].reshape(-1)
+                    gsel.append(g_su)
+                    hsel.append(h_su)
+
+                if k_tan_pairs > 0:
+                    xb_0 = xb_j[active_steps_j]
+                    xb_1 = xb_j[active_steps_j + 1]
+                    ar_s = jnp.arange(n_active_steps)
+                    g_tan_list: list[Any] = []
+                    h_tan_list: list[Any] = []
+                    h_min_list: list[Any] = []
+                    for f_idx, (s0, s1) in enumerate(self.support_slices):
+                        pw_0 = ft["pw_sup"][active_steps_j, s0:s1]
+                        pw_1 = ft["pw_sup"][active_steps_j + 1, s0:s1]
+                        z_st = 0.5 * (pw_0[:, :, 2] + pw_1[:, :, 2]) - sup_floor_z
+                        z_min = jnp.min(z_st, axis=1, keepdims=True)
+                        flat_st = (
+                            ft["sup_is_flat"][active_steps_j, f_idx]
+                            & ft["sup_is_flat"][active_steps_j + 1, f_idx]
+                        )
+                        thresh = jnp.where(flat_st[:, None], max(0.5 * sup_band, 1e-4), 1e-4)
+                        pt_ok = z_st <= (z_min + thresh)
+                        dp_all = pw_1[:, :, :2] - pw_0[:, :, :2]
+                        disp_cur = jnp.sqrt(jnp.maximum(jnp.sum(dp_all * dp_all, axis=-1), 1e-18))
+                        cap_sl = cap_sup_slip[active_steps_j, s0:s1]
+                        i_sel = jnp.argmax(jnp.where(pt_ok, disp_cur - cap_sl, -1e9), axis=1)
+                        dp_sel = dp_all[ar_s, i_sel]
+                        cap_sel = cap_sl[ar_s, i_sel]
+                        j0_sel = ft["J_sup_xy"][active_steps_j, s0 + i_sel]
+                        j1_sel = ft["J_sup_xy"][active_steps_j + 1, s0 + i_sel]
+                        g_dp = (
+                            jnp.einsum("sk,sdm->sdkm", xb_1, j1_sel)
+                            - jnp.einsum("sk,sdm->sdkm", xb_0, j0_sel)
+                        ).reshape(n_active_steps, 2, n_var)
+                        g_oct = jnp.einsum("od,sdv->sov", oct_dirs_j, g_dp)
+                        proj_cur = jnp.einsum("od,sd->so", oct_dirs_j, dp_sel)
+                        h_oct_raw = cap_sel[:, None] - proj_cur
+                        st_f = (
+                            ft["sup_stable_t"][active_steps_j, f_idx]
+                            & ft["sup_stable_t"][active_steps_j + 1, f_idx]
+                        )
+                        g_oct_f = jnp.where(st_f[:, None, None], g_oct, 0.0)
+                        h_oct_f = jnp.where(
+                            st_f[:, None], h_oct_raw, jnp.asarray(1e6, dtype=P.dtype)
+                        )
+                        g_tan_list.append(g_oct_f)
+                        h_tan_list.append(h_oct_f)
+                        h_min_list.append(jnp.min(h_oct_f, axis=1))
+                    # Interleave (step, foot) so tied margins never starve one foot.
+                    g_tan_all = jnp.stack(g_tan_list, axis=1).reshape(
+                        n_active_steps * n_sup_f, 8, n_var
+                    )
+                    h_tan_all = jnp.stack(h_tan_list, axis=1).reshape(n_active_steps * n_sup_f, 8)
+                    h_tan_min = jnp.stack(h_min_list, axis=1).reshape(n_active_steps * n_sup_f)
+                    if k_tan_pairs >= n_active_steps * n_sup_f:
+                        gsel.append(g_tan_all.reshape(-1, n_var))
+                        hsel.append(h_tan_all.reshape(-1))
+                    else:
+                        _, itan = jax.lax.top_k((-h_tan_min).astype(jnp.float32), k_tan_pairs)
+                        gsel.append(g_tan_all[itan].reshape(-1, n_var))
+                        hsel.append(h_tan_all[itan].reshape(-1))
 
                 if has_speed:
                     d_act = dbar[:, nf + j_sel]
@@ -1522,9 +1971,10 @@ class _WindowRepairKernels:
                     q_a = _step(alpha_new)
                     return alpha_new, q_a, violation(q_a)
 
+                min_alpha = 1.0 / 64.0 if has_sup else 0.125
                 q_one = _step(1.0)
                 _, q_trial, v_trial = jax.lax.while_loop(
-                    lambda state: (state[2] > v_ok) & (state[0] > 0.125),
+                    lambda state: (state[2] > v_ok) & (state[0] > min_alpha),
                     _shorter,
                     (jnp.asarray(1.0, dtype=x_step.dtype), q_one, violation(q_one)),
                 )
@@ -1544,15 +1994,36 @@ class _WindowRepairKernels:
                 }
 
             n_rows = (
-                (min(s.window_floor_rows, n_active * k_fl) if k_fl > 0 else 0)
-                + (min(s.window_sc_rows, n_active * k_sc_total) if k_sc_total > 0 else 0)
-                + (min(s.window_limit_rows, n_active * 2 * k_lim) if k_lim > 0 else 0)
+                (
+                    min(s.window_floor_rows, n_active * k_fl)
+                    if (k_fl > 0 and n_active > 0 and s.window_floor_rows > 0)
+                    else 0
+                )
+                + (
+                    min(s.window_sc_rows, n_active * k_sc_total)
+                    if (k_sc_total > 0 and n_active > 0 and s.window_sc_rows > 0)
+                    else 0
+                )
+                + (
+                    min(s.window_limit_rows, n_active * 2 * k_lim)
+                    if (k_lim > 0 and n_active > 0 and s.window_limit_rows > 0)
+                    else 0
+                )
+                + (n_active * n_sup_f if has_sup_up else 0)
+                + (8 * k_tan_pairs if k_tan_pairs > 0 else 0)
                 + (2 * min(s.window_speed_rows, n_steps * m_j) if has_speed else 0)
                 + (26 * k_rc_steps if k_rc_steps > 0 else 0)
             )
             ws0 = jnp.zeros((n_rows,), dtype=q_win.dtype)
+            v_start = violation(q_win)
+            if has_sup:
+                # A smoothed seed may already violate contact. Only keep it when
+                # feasible, otherwise linearize at the current solved trajectory.
+                feasible = jnp.isfinite(v_start) & (v_start <= 0.5 * GUARD_TOL)
+                q_win = jnp.where(feasible, q_win, q_reference)
+                v_start = jnp.where(feasible, v_start, violation(q_reference))
             (q_out, _, _), hist = jax.lax.scan(
-                one_iter, (q_win, ws0, violation(q_win)), None, length=s.iterations
+                one_iter, (q_win, ws0, v_start), None, length=s.iterations
             )
             return {
                 "q": q_out,
@@ -1562,6 +2033,76 @@ class _WindowRepairKernels:
                 "qp_ok": hist["qp_ok"],
                 "step_accepted": hist["step_accepted"],
             }
+
+        if has_sup:
+
+            def run_support(
+                q_win: Any,
+                refs: dict[str, Any],
+                dt: Any,
+                slack_sc: Any,
+                slack_ssc: Any,
+                slack_pf: Any,
+                slack_bf: Any,
+                slack_sf: Any,
+                v_cap_step: Any,
+                root_cap_step: Any,
+                j_sel: Any,
+                pidx: Any,
+                slack_sup_fl: Any,
+                slack_sup_gap: Any,
+                cap_sup_slip: Any,
+                q_reference: Any,
+            ) -> dict[str, Any]:
+                return _run_impl(
+                    q_win,
+                    refs,
+                    dt,
+                    slack_sc,
+                    slack_ssc,
+                    slack_pf,
+                    slack_bf,
+                    slack_sf,
+                    v_cap_step,
+                    root_cap_step,
+                    j_sel,
+                    pidx,
+                    slack_sup_fl=slack_sup_fl,
+                    slack_sup_gap=slack_sup_gap,
+                    cap_sup_slip=cap_sup_slip,
+                    q_reference=q_reference,
+                )
+
+            return run_support
+
+        def run(
+            q_win: Any,
+            refs: dict[str, Any],
+            dt: Any,
+            slack_sc: Any,
+            slack_ssc: Any,
+            slack_pf: Any,
+            slack_bf: Any,
+            slack_sf: Any,
+            v_cap_step: Any,
+            root_cap_step: Any,
+            j_sel: Any,
+            pidx: Any,
+        ) -> dict[str, Any]:
+            return _run_impl(
+                q_win,
+                refs,
+                dt,
+                slack_sc,
+                slack_ssc,
+                slack_pf,
+                slack_bf,
+                slack_sf,
+                v_cap_step,
+                root_cap_step,
+                j_sel,
+                pidx,
+            )
 
         return run
 
@@ -1628,6 +2169,18 @@ class _ClipState:
         self.keys = list(k.keys)
         self.base_rows: dict[str, dict[int, NDArray[np.float64]]] = {kk: {} for kk in self.keys}
         self.cur_rows: dict[str, dict[int, NDArray[np.float64]]] = {kk: {} for kk in self.keys}
+        self.base_tf: NDArray[np.float64] | None = None
+        self.support_stable_n: NDArray[np.bool_] | None = None
+        self.support_stable_any: NDArray[np.bool_] | None = None
+        self.base_sup_cap_disp: NDArray[np.float64] | None = None
+        if k.has_support:
+            self.base_tf = self.tf.copy()
+            st_n, _, _, ok_sup = _support_masks_np(k.support_side_indices, frames, 0, len(q_sol))
+            if ok_sup:
+                self.support_stable_n = st_n
+                self.support_stable_any = st_n.any(axis=1)
+            _, base_disp = k._support_step_disp_np(self.tf)
+            self.base_sup_cap_disp = np.maximum(k.support_tangent_speed / self.fps, base_disp)
 
     def base_at(self, idx: NDArray[np.int64]) -> dict[str, NDArray[np.float64]]:
         idx_list = [int(i) for i in idx.tolist()]
@@ -1637,7 +2190,8 @@ class _ClipState:
         missing = sorted({i for i in idx_list if i not in first_map})
         if missing:
             miss_arr = np.asarray(missing, dtype=np.int64)
-            vals = self.k.values_np(self.tf[miss_arr], q=self.q_sol[miss_arr])
+            tf_src = self.base_tf if self.base_tf is not None else self.tf
+            vals = self.k.values_np(tf_src[miss_arr], q=self.q_sol[miss_arr])
             for kk in self.keys:
                 row_map = self.base_rows[kk]
                 arr = vals[kk]
@@ -1724,6 +2278,8 @@ def _detect(
             near_thresh = s.near_mm * 1e-3
             for kk in st.keys:
                 act |= cur_near[kk].min(axis=-1) < near_thresh
+        if st.support_stable_any is not None:
+            act |= st.support_stable_any[near]
         active = np.zeros(n, dtype=bool)
         active[near[act]] = True
         frame_pop &= maximum_filter1d(
@@ -1771,6 +2327,7 @@ def _window_start(
     s: WindowRepairSettings,
     k: _WindowRepairKernels,
     pop_score: NDArray[np.float64],
+    stance_chain: NDArray[np.float64] | None = None,
 ) -> tuple[NDArray[np.float64], NDArray[np.int64]]:
     start = _smooth_start(q_win, s, k.nq_f)
     opt_idx = np.flatnonzero(k.optimizable)
@@ -1781,12 +2338,108 @@ def _window_start(
         return start, np.zeros((0,), dtype=np.int64)
     moved = np.abs(start[:, k.nq_f + opt_idx] - q_win[:, k.nq_f + opt_idx]).max(axis=0)
     chain = (k.chain_of_link[:, opt_idx] * pop_score[:, None]).max(axis=0)
+    if stance_chain is not None and k.nf > 0 and len(pop_score) > 0:
+        root_pop = float(pop_score[0])
+        if root_pop > 0.0:
+            chain = np.maximum(chain, 0.5 * root_pop * stance_chain[opt_idx])
     order = np.lexsort((-moved, -chain))
     j_sel = np.sort(opt_idx[order[:m_j]]).astype(np.int64)
     keep = np.setdiff1d(np.arange(k.n_act), j_sel)
     if len(keep):
         start[:, k.nq_f + keep] = q_win[:, k.nq_f + keep]
     return start, j_sel
+
+
+def _guard_support(  # noqa: PLR0911 - early exits report the first failing invariant
+    k: _WindowRepairKernels,
+    cand: NDArray[np.float64],
+    q_sol: NDArray[np.float64],
+    a: int,
+    b: int,
+    fps: float,
+    base_vals: dict[str, NDArray[np.float64]],
+    vals: dict[str, NDArray[np.float64]],
+    tf_new: NDArray[np.float64],
+    lo: int,
+    frames: dict[str, NDArray],
+    tf_base: NDArray[np.float64] | None,
+) -> str:
+    """Reject worsened actual per-foot positive gap outside band or added stance slip."""
+    lo_s, hi_s = max(a - 1, 0), min(b + 1, len(cand))
+    stable_n, stable_t, is_flat, ok_sup = _support_masks_np(
+        k.support_side_indices, frames, lo_s, hi_s
+    )
+    if not ok_sup:
+        return "nonfinite"
+
+    # 1. Per-foot positive gap outside band during stable normal stance on [a, b).
+    st_n_win = stable_n[a - lo_s : b - lo_s]
+    tf_b_slice: NDArray[np.float64] | None = None
+    if np.any(st_n_win):
+        sf_new = vals["support_floor"]
+        sf_old = base_vals.get("support_floor")
+        if sf_old is None:
+            tf_b_slice = (
+                tf_base[lo_s:hi_s] if tf_base is not None else k.link_poses(q_sol[lo_s:hi_s])
+            )
+            if not np.all(np.isfinite(tf_b_slice)):
+                return "nonfinite"
+            sf_old = (
+                k._support_points_world_np(tf_b_slice[a - lo_s : b - lo_s])[:, :, 2]
+                - k.support_floor_z
+            )
+        gap_new = k._support_foot_gaps_np(sf_new)
+        gap_old = k._support_foot_gaps_np(sf_old)
+        if not (np.all(np.isfinite(gap_new)) and np.all(np.isfinite(gap_old))):
+            return "nonfinite"
+        excess_new = np.maximum(0.0, gap_new - k.support_band)
+        excess_old = np.maximum(0.0, gap_old - k.support_band)
+        worse_gap = np.where(st_n_win, excess_new - excess_old, 0.0)
+        if np.any(worse_gap > SUPPORT_GAP_TOL):
+            t_rel, f_idx = np.unravel_index(int(np.argmax(worse_gap)), worse_gap.shape)
+            return f"support_gap:{1e3 * float(worse_gap[t_rel, f_idx]):.2f}mm@{a + int(t_rel)}"
+
+    # 2. Same-material-point XY slip during stable tangential support including window boundaries.
+    if hi_s - lo_s > 1:
+        stable_t_step = stable_t[:-1] & stable_t[1:]
+        if np.any(stable_t_step):
+            tf_n_s = tf_new[lo_s - lo : hi_s - lo]
+            if tf_b_slice is None:
+                tf_b_slice = (
+                    tf_base[lo_s:hi_s] if tf_base is not None else k.link_poses(q_sol[lo_s:hi_s])
+                )
+            if not np.all(np.isfinite(tf_b_slice)):
+                return "nonfinite"
+            z_step_new, disp_new = k._support_step_disp_np(tf_n_s)
+            _, disp_old = k._support_step_disp_np(tf_b_slice)
+            speed_new = disp_new * float(fps)
+            speed_old = disp_old * float(fps)
+            if not (np.all(np.isfinite(speed_new)) and np.all(np.isfinite(speed_old))):
+                return "nonfinite"
+            flat_step = is_flat[:-1] & is_flat[1:]
+            slip_tol = max(SUPPORT_SLIP_TOL_MPS, GUARD_TOL * float(fps))
+            worst_slip = 0.0
+            worst_t = 0
+            for f_idx, (s0, s1) in enumerate(k.support_slices):
+                st_f = stable_t_step[:, f_idx]
+                if not np.any(st_f):
+                    continue
+                zf = z_step_new[:, s0:s1]
+                zmin = zf.min(axis=1, keepdims=True)
+                thresh = np.where(
+                    flat_step[:, f_idx : f_idx + 1], max(0.5 * k.support_band, 1e-4), 1e-4
+                )
+                pt_active = zf <= (zmin + thresh)
+                ex_new = np.maximum(0.0, speed_new[:, s0:s1] - k.support_tangent_speed)
+                ex_old = np.maximum(0.0, speed_old[:, s0:s1] - k.support_tangent_speed)
+                delta = np.where(st_f[:, None] & pt_active, ex_new - ex_old, 0.0)
+                max_d = float(delta.max())
+                if max_d > worst_slip:
+                    worst_slip = max_d
+                    worst_t = int(np.unravel_index(int(np.argmax(delta)), delta.shape)[0])
+            if worst_slip > slip_tol:
+                return f"support_slip:{1e3 * worst_slip:.1f}mm/s@{lo_s + worst_t}"
+    return ""
 
 
 def _guard(  # noqa: PLR0911 - sequential early-exit safety checks
@@ -1800,6 +2453,7 @@ def _guard(  # noqa: PLR0911 - sequential early-exit safety checks
     s: WindowRepairSettings,
     tf_cur: NDArray[np.float64],
     frames: dict[str, NDArray] | None = None,
+    tf_base: NDArray[np.float64] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Strict non-degradation guard on geometry, limits, speed caps, root cap, and jerk."""
     if not np.all(np.isfinite(cand[a:b])):
@@ -1859,6 +2513,13 @@ def _guard(  # noqa: PLR0911 - sequential early-exit safety checks
             flat_idx = int(np.argmax(worse))
             t_rel = flat_idx // v.shape[1] if v.ndim > 1 else flat_idx
             return f"{key}:{1e3 * float(worse.max()):.2f}mm@{a + t_rel}", {}
+
+    if k.has_support and frames is not None:
+        sup_reason = _guard_support(
+            k, cand, q_sol, a, b, fps, base_vals, vals, tf_new, lo, frames, tf_base
+        )
+        if sup_reason:
+            return sup_reason, {}
 
     tf_old = tf_cur[lo:hi]
     jp_n, jr_n = link_jerks(tf_new[..., :3, 3], tf_new[..., :3, :3], fps=fps)
@@ -1975,6 +2636,14 @@ def repair_solved_trajectory(
             return jnp.asarray(a_np, dtype=jnp.float64)
         return jnp.asarray(a_np)
 
+    def _win_stance_chain(start_idx: int) -> NDArray[np.float64] | None:
+        if not k.has_support or st.support_stable_n is None or k.n_act == 0:
+            return None
+        in_stance = st.support_stable_n[start_idx : start_idx + win_len].any(axis=0)
+        if not np.any(in_stance):
+            return None
+        return k.support_foot_chains[in_stance].max(axis=0)
+
     for _ in range(s.max_rounds):
         pops, link_score = _detect(k, s, q, st, fps_f, v_lo, v_hi)
         if stats["pops"] == 0:
@@ -1999,7 +2668,13 @@ def repair_solved_trajectory(
                 s.batch - len(chunk)
             )
             starts = [
-                _window_start(q[i : i + win_len], s, k, link_score[i : i + win_len].max(axis=0))
+                _window_start(
+                    q[i : i + win_len],
+                    s,
+                    k,
+                    link_score[i : i + win_len].max(axis=0),
+                    stance_chain=_win_stance_chain(i),
+                )
                 for i in idx
             ]
             q_win = np.stack([x[0] for x in starts], axis=0)
@@ -2084,7 +2759,7 @@ def repair_solved_trajectory(
             else:
                 rcaps = np.full((s.batch, win_len - 1), 1e6, dtype=np.float64)
 
-            args = (
+            args: tuple[Any, ...] = (
                 jnp.asarray(q_win, dtype=jnp.float64),
                 {kk: _canon_ref(v) for kk, v in refs.items()},
                 jnp.full((s.batch,), 1.0 / fps_f, dtype=jnp.float64),
@@ -2098,6 +2773,32 @@ def repair_solved_trajectory(
                 jnp.asarray(j_sel, dtype=jnp.int32),
                 jnp.asarray(pidx, dtype=jnp.int32),
             )
+            if k.has_support:
+                assert st.base_sup_cap_disp is not None
+                sl_sup_fl = np.stack(
+                    [np.maximum(0.0, -v["support_floor"]) for v in bv],
+                    axis=0,
+                )
+                sl_sup_gap = np.stack(
+                    [
+                        np.maximum(
+                            0.0, k._support_foot_gaps_np(v["support_floor"]) - k.support_band
+                        )
+                        for v in bv
+                    ],
+                    axis=0,
+                )
+                cap_sup_slip = np.stack(
+                    [st.base_sup_cap_disp[i : i + win_len - 1] for i in idx],
+                    axis=0,
+                )
+                args = (
+                    *args,
+                    jnp.asarray(sl_sup_fl, dtype=jnp.float64),
+                    jnp.asarray(sl_sup_gap, dtype=jnp.float64),
+                    jnp.asarray(cap_sup_slip, dtype=jnp.float64),
+                    jnp.asarray(np.stack([q[i : i + win_len] for i in idx]), dtype=jnp.float64),
+                )
             fn, c_s = k.sqp(win_len, args)
             stats["compile_s"] += c_s
             t1 = time.perf_counter()
@@ -2158,6 +2859,7 @@ def repair_solved_trajectory(
                     s,
                     st.tf,
                     frames=frames,
+                    tf_base=st.base_tf,
                 )
                 if reason:
                     q[a:b] = prev
@@ -2181,6 +2883,9 @@ __all__ = [
     "DEFAULT_DETECT_MPS3",
     "GUARD_TOL",
     "JERK_TOL",
+    "STABLE_SUPPORT_CONF",
+    "SUPPORT_GAP_TOL",
+    "SUPPORT_SLIP_TOL_MPS",
     "WindowRepairSettings",
     "bspline_basis",
     "link_jerks",
