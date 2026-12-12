@@ -1539,6 +1539,7 @@ def _build_solver(
     cfg_mask = np.asarray([e.canonical_name not in auto_canons for e in entries], dtype=bool)
     w_pos_nominal = w_pos_eff[cfg_mask] if np.any(cfg_mask) else w_pos_eff
     resolved_weights: ResolvedQPWeights | None = None
+    scale_sq = 1.0
     if config.scale_normalize_weights:
         # Preserve exact config.damping at 30 Hz and scale as 1/gain^2 across frame rates.
         damping_unit = float(config.damping) * (30.0 * 30.0) if config.damping > 0.0 else 0.0
@@ -1613,11 +1614,13 @@ def _build_solver(
     ]
     names: list[str] = []
     has_no_slip_task = False
-    if config.stance_contact and (eff_no_slip > 0.0 or eff_plant > 0.0):
+    contact_mode = config.contact_mode
+    use_no_slip = config.stance_contact and (eff_no_slip > 0.0 or eff_plant > 0.0)
+    if use_no_slip or contact_mode != "off":
         foot_by_side = _foot_support_points_by_side(pipeline.robot, model)
         active_support = [s for s in foot_by_side if s is not None]
         active_side_idxs = tuple(i for i, s in enumerate(foot_by_side) if s is not None)
-        if active_support:
+        if active_support and use_no_slip:
             tasks.append(
                 make_no_slip_task(
                     robot,
@@ -1632,7 +1635,7 @@ def _build_solver(
             )
             has_no_slip_task = True
             names.append("no_slip+plant" if eff_plant > 0.0 else "no_slip")
-        else:
+        elif contact_mode == "off":
             _log.warning(
                 "robot %r: stance_contact enabled but left/right foot proxies unavailable; "
                 "skipping NoSlipTask",
@@ -1869,6 +1872,35 @@ def _build_solver(
             )
             names.append("self_collision")
 
+    if contact_mode != "off":
+        from .support import SupportContactConstraint, foot_forward
+
+        if not active_support:
+            raise ValueError(
+                f"robot {pipeline.robot.preset.name!r}: contact_mode={contact_mode!r} "
+                "requires real foot soles, but left/right foot proxies are unavailable"
+            )
+        constraint = SupportContactConstraint(
+            robot,
+            active_support,
+            side_indices=active_side_idxs,
+            forward_dirs=foot_forward(robot, active_support, pipeline.robot.preset.forward_axis),
+            contact_key="support_tangent_w",
+            rolling_tangent_scale=1.0,
+            gain=plant_gain,
+            dt=dt,
+            gain_dt_cap=cap_eta,
+            floor_z=float(config.floor_margin),
+            scale_sq=scale_sq,
+        )
+        constraint.hierarchical = contact_mode == "hierarchical"
+        constraints.append(constraint)
+        names.append(
+            "support_contact_hierarchical"
+            if contact_mode == "hierarchical"
+            else "support_contact"
+        )
+
     eff_fast_qp = bool(config.fast_qp and config.packed_tape)
     if config.fast_qp and not config.packed_tape:
         _log.warning(
@@ -1884,6 +1916,7 @@ def _build_solver(
         or eff_sca_smooth > 0.0
         or eff_accel > 0.0
         or has_no_slip_task
+        or contact_mode != "off"
         or sc_corr_steps > 0
         or eff_fast_qp
         or bool(config.packed_tape)

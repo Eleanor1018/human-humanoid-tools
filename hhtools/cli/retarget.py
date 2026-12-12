@@ -459,6 +459,18 @@ def _expand_interaction_inputs(inputs: list[Path]) -> list[Path]:
 
 
 _RUN_DIR_MOTION_EXTS: tuple[str, ...] = (".npz", ".bvh", ".glb", ".gltf")
+_FRAX_CONTACT_MODES: tuple[str, ...] = ("off", "support", "hierarchical")
+
+
+def _normalize_frax_contact_mode(value: str) -> str:
+    """Validate and canonicalize ``--frax-contact-mode``."""
+    norm = value.strip().lower()
+    if norm not in _FRAX_CONTACT_MODES:
+        allowed = ", ".join(repr(mode) for mode in _FRAX_CONTACT_MODES)
+        raise typer.BadParameter(
+            f"--frax-contact-mode must be one of {allowed}, got {value!r}"
+        )
+    return norm
 
 
 def _expand_inputs(inputs: list[Path]) -> list[Path]:
@@ -570,6 +582,14 @@ def retarget(
             "Scene clips use FraxScenePipeline."
         ),
     ),
+    frax_contact_mode: str | None = typer.Option(
+        None,
+        "--frax-contact-mode",
+        help=(
+            "FRAX foot contact ('off', 'support', 'hierarchical'). Requires the EMR profile "
+            "when enabled. Hierarchical solving is available for flat motion only."
+        ),
+    ),
     window_repair: bool | None = typer.Option(
         None,
         "--window-repair/--no-window-repair",
@@ -617,6 +637,10 @@ def retarget(
                 f"--frax-profile must be one of {sorted(PROFILE_EXPANSIONS)}, got {frax_profile!r}"
             )
         frax_profile = norm_prof
+    if frax_contact_mode is not None:
+        frax_contact_mode = _normalize_frax_contact_mode(frax_contact_mode)
+        if backend != "frax":
+            raise typer.BadParameter("--frax-contact-mode requires --backend frax")
     if window_repair is not None and backend != "frax":
         raise typer.BadParameter("--window-repair is only supported with --backend frax")
     if hand_retarget_mode is not None:
@@ -748,6 +772,8 @@ def retarget(
         overrides = {}
         if frax_profile is not None:
             overrides["profile"] = frax_profile
+        if frax_contact_mode is not None:
+            overrides["contact_mode"] = frax_contact_mode
         if frax_floor is not None:
             overrides["floor"] = frax_floor
         if frax_self_collision is not None:
@@ -1115,6 +1141,14 @@ def interaction_mesh_run(
         "--frax-profile",
         help="Optional FRAX scene profile ('legacy' or 'emr') when --solver frax is active.",
     ),
+    frax_contact_mode: str | None = typer.Option(
+        None,
+        "--frax-contact-mode",
+        help=(
+            "FRAX foot contact for scenes ('off' or 'support'). "
+            "Enable with --solver frax --frax-profile emr."
+        ),
+    ),
     hand_retarget_mode: str | None = typer.Option(
         None,
         "--hand-retarget-mode",
@@ -1151,6 +1185,10 @@ def interaction_mesh_run(
         from hhtools.retarget.frax_backend import frax_available
 
         solver = "frax" if frax_available() else "osqp"
+    if frax_contact_mode is not None:
+        frax_contact_mode = _normalize_frax_contact_mode(frax_contact_mode)
+        if solver != "frax":
+            raise typer.BadParameter("--frax-contact-mode requires --solver frax")
     if solver == "frax":
         from hhtools.retarget.frax_backend import missing_frax_dependencies
 
@@ -1210,6 +1248,22 @@ def interaction_mesh_run(
     input_paths, input_keys = _validate_cli_output_against_inputs(
         files, output, fmt, output_is_file=output_is_file
     )
+    frax_cfg = None
+    if solver == "frax":
+        frax_overrides: dict[str, object] = {}
+        if frax_profile is not None:
+            frax_overrides["profile"] = frax_profile.strip().lower()
+        if frax_contact_mode is not None:
+            frax_overrides["contact_mode"] = frax_contact_mode
+        if hand_retarget_mode is not None:
+            frax_overrides["hand_retarget_mode"] = hand_retarget_mode
+        if frax_overrides:
+            from hhtools.retarget.frax_backend.config import frax_config_for_preset
+
+            try:
+                frax_cfg = frax_config_for_preset(robot_model.preset, **frax_overrides)
+            except ValueError as err:
+                raise typer.BadParameter(str(err)) from err
     if not output_is_file:
         output.mkdir(parents=True, exist_ok=True)
 
@@ -1241,19 +1295,11 @@ def interaction_mesh_run(
                 FraxSceneConfig,
                 FraxScenePipeline,
             )
-            from hhtools.retarget.frax_backend.config import frax_config_for_preset
 
-            frax_cfg = None
             scene_cfg = None
-            frax_overrides: dict[str, object] = {}
             if frax_profile is not None:
                 prof = frax_profile.strip().lower()
-                frax_overrides["profile"] = prof
                 scene_cfg = FraxSceneConfig.from_profile(prof)  # type: ignore[arg-type]
-            if hand_retarget_mode is not None:
-                frax_overrides["hand_retarget_mode"] = hand_retarget_mode
-            if frax_overrides:
-                frax_cfg = frax_config_for_preset(robot_model.preset, **frax_overrides)
             pipe = FraxScenePipeline.from_calibration(
                 robot_model,
                 motion,
