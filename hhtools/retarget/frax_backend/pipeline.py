@@ -104,6 +104,8 @@ from hhtools.retarget.frax_backend.solvers import (  # noqa: E402
     semantic_b_step_limits,
 )
 from hhtools.retarget.frax_backend.stance import (  # noqa: E402
+    SUPPORT_SWING,
+    build_foot_contact_plan,
     contact_weights,
     detect_foot_contact_modes,
     estimate_robot_hip_leg_reach,
@@ -531,6 +533,7 @@ class _Solver:
     overflow_constraints: tuple[Any, ...] = ()
     resolved_qp_weights: ResolvedQPWeights | None = None
     has_no_slip_task: bool = False
+    contact_mode: str = "off"
     has_rich_diagnostics: bool = False
     use_packed_tape: bool = False
     steps_per_frame: int = 1
@@ -1981,6 +1984,7 @@ def _build_solver(
         overflow_constraints=tuple(overflow_constraints),
         resolved_qp_weights=resolved_weights,
         has_no_slip_task=has_no_slip_task,
+        contact_mode=config.contact_mode,
         has_rich_diagnostics=has_rich_diag,
         use_packed_tape=bool(config.packed_tape and has_rich_diag),
         steps_per_frame=k_steps,
@@ -2136,6 +2140,15 @@ def _pad_frames(frames: dict[str, NDArray], length: int) -> dict[str, NDArray]:
     return {
         k: np.concatenate([v, np.repeat(v[-1:], length - n, axis=0)]) for k, v in frames.items()
     }
+
+
+def _pad_real_clip_array(arr: NDArray, n_init: int, n_stab: int) -> NDArray:
+    """Edge-repeat a real-frame array across ``n_init`` warm-up and ``n_stab`` tail frames."""
+    if n_init <= 0 and n_stab <= 0:
+        return arr
+    pre_blk = np.repeat(arr[:1], n_init, axis=0) if n_init > 0 else arr[:0]
+    post_blk = np.repeat(arr[-1:], n_stab, axis=0) if n_stab > 0 else arr[:0]
+    return np.concatenate([pre_blk, arr, post_blk], axis=0)
 
 
 @dataclass
@@ -2539,6 +2552,7 @@ class FraxPipeline(IKPipelineBase):
             "steps_per_frame": cfg.steps_per_frame,
             "arm_frames": cfg.arm_frames,
             "stance_contact": cfg.stance_contact,
+            "contact_mode": cfg.contact_mode,
             "contact_speed_fade_mps": cfg.contact_speed_fade_mps,
             "contact_speed_thresh_mps": cfg.contact_speed_thresh_mps,
             "self_collision_correction_steps": cfg.self_collision_correction_steps,
@@ -2719,6 +2733,9 @@ class FraxPipeline(IKPipelineBase):
 
         # Phase 2 stance contact detection & C^2 target locking (with leg-reach attenuation).
         contact_w_padded: NDArray[np.float64] | None = None
+        plant_w_padded: NDArray[np.float64] | None = None
+        support_mode_padded: NDArray[np.int32] | None = None
+        tangent_w_padded: NDArray[np.float64] | None = None
         any_contacts_real: NDArray[np.bool_] | None = None
         ankle_contacts_real: NDArray[np.bool_] | None = None
         targets_modified = False
@@ -2739,6 +2756,7 @@ class FraxPipeline(IKPipelineBase):
             None,
         )
         if cfg.stance_contact:
+            use_contact_plan = cfg.contact_mode != "off"
             ankle_pos, toe_pos = extract_source_foot_positions(
                 motion,
                 source_to_canonical=self._source_to_canonical_override,
@@ -2771,6 +2789,25 @@ class FraxPipeline(IKPipelineBase):
                 )
                 any_contacts_real = modes.any_contact
                 ankle_contacts_real = modes.ankle_contact
+                if use_contact_plan:
+                    # Build support mode and normal confidence before leg-reach attenuation so
+                    # long strides can release XY anchors without losing vertical support.
+                    contact_plan = build_foot_contact_plan(
+                        modes,
+                        fps=float(motion.framerate),
+                        ankle_pos=ankle_pos,
+                        toe_pos=toe_pos,
+                        floor_z=0.0,
+                        max_ankle_above_floor=max_ank_cap,
+                    )
+                    any_contacts_real = contact_plan.any_contact
+                    ankle_contacts_real = contact_plan.ankle_contact
+                    plant_w_padded = _pad_real_clip_array(
+                        contact_plan.normal_confidence, n_init, n_stab
+                    )
+                    support_mode_padded = _pad_real_clip_array(
+                        contact_plan.support_mode, n_init, n_stab
+                    )
                 pushoff_gate = (
                     pushoff_speed_gate(
                         ankle_pos,
@@ -2788,6 +2825,10 @@ class FraxPipeline(IKPipelineBase):
                     gate=pushoff_gate,
                 )
 
+                if use_contact_plan:
+                    # An unreachable ankle anchor can release while the local pivot stays still.
+                    # Honour source push-off independently of the reach attenuation below.
+                    tangent_w_padded = _pad_real_clip_array(cw_real, n_init, n_stab)
                 if pre is not None and pre.enable_stance_target_lock:
                     locked_real, reach_w_real = lock_stance_targets(
                         targets[n_init : n_init + n_real],
@@ -2811,14 +2852,7 @@ class FraxPipeline(IKPipelineBase):
                     # or cross-height R2R never drag the pelvis.
                     cw_real = cw_real * reach_w_real
 
-                if n_init > 0 or n_stab > 0:
-                    pre_blk = np.repeat(cw_real[:1], n_init, axis=0) if n_init > 0 else cw_real[:0]
-                    post_blk = (
-                        np.repeat(cw_real[-1:], n_stab, axis=0) if n_stab > 0 else cw_real[:0]
-                    )
-                    contact_w_padded = np.concatenate([pre_blk, cw_real, post_blk], axis=0)
-                else:
-                    contact_w_padded = cw_real
+                contact_w_padded = _pad_real_clip_array(cw_real, n_init, n_stab)
             else:
                 _log.warning(
                     "motion %r: stance_contact enabled but source ankle positions unavailable "
@@ -2827,6 +2861,9 @@ class FraxPipeline(IKPipelineBase):
                     n_real,
                 )
                 contact_w_padded = np.zeros((n_total, 2), dtype=np.float64)
+                if use_contact_plan:
+                    plant_w_padded = np.zeros((n_total, 2), dtype=np.float64)
+                    support_mode_padded = np.full((n_total, 2), SUPPORT_SWING, dtype=np.int32)
 
         # Ground-datum Z alignment:
         # * When FeetStabilizer is disabled (EMR Phase 2), align credible stance frames
@@ -2916,7 +2953,14 @@ class FraxPipeline(IKPipelineBase):
         }
         if contact_w_padded is not None:
             frames["contact_w"] = contact_w_padded
-            frames["plant_w"] = contact_w_padded
+            frames["plant_w"] = (
+                plant_w_padded if plant_w_padded is not None else contact_w_padded
+            )
+        if support_mode_padded is not None:
+            frames["support_mode"] = support_mode_padded
+            frames["support_tangent_w"] = (
+                tangent_w_padded if tangent_w_padded is not None else frames["contact_w"]
+            )
         if cfg.root_smooth_weight > 0.0 or cfg.sca_smooth_weight > 0.0 or cfg.accel_weight > 0.0:
             root_vel_ref = np.zeros((n_total, 3), dtype=np.float64)
             if pelvis_col is not None and n_total > 1:

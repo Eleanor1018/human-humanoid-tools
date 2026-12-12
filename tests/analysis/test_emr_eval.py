@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,7 @@ import pytest
 
 from hhtools.analysis.emr_eval import (
     EMREvalResult,
+    _resolve_contact_mask,
     check_pareto_gate,
     detect_source_contacts,
     evaluate_retargeted_motion,
@@ -786,3 +788,221 @@ def test_analytic_sphere_floor_rest_overlap_differential_and_lafan_toes(tmp_path
         is_r2r=False,
     )
     assert src_kind == "source_h2r"
+
+
+def _set_flat_foot_lift(q: np.ndarray, frame: int, side: int, lift_m: float) -> None:
+    """Keep the foot box flat while raising it by ``lift_m`` via hip+ankle pitch."""
+    phi = math.acos(max(-1.0, min(1.0, 1.0 - lift_m / 0.32)))
+    hip_col = 7 + (0 if side == 0 else 2)
+    ankle_col = hip_col + 1
+    q[frame, hip_col] = phi
+    q[frame, ankle_col] = -phi
+
+
+def _make_source_motion(
+    bone_names: list[str],
+    parent_names: list[str | None],
+    positions: np.ndarray,
+    fps: float = 30.0,
+) -> Motion:
+    n_frames, n_bones, _ = positions.shape
+    hier = Hierarchy.from_parent_names(bone_names, parent_names)
+    return Motion(
+        name="src_motion",
+        hierarchy=hier,
+        positions=positions.astype(np.float32),
+        quaternions=np.tile(
+            np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (n_frames, n_bones, 1)
+        ),
+        framerate=fps,
+    )
+
+
+def test_resolve_contact_mask_xsens_aliases_and_existing_sources(mini_biped):
+    n = 20
+    fps = 30.0
+    foot_z_min = np.zeros((n, 2), dtype=np.float64)
+
+    # 1. Xsens H2R (LeftAnkle/RightAnkle + LeftToe/RightToe): right foot lifts on frames 7..14.
+    xsens_pos = np.zeros((n, 5, 3), dtype=np.float64)
+    xsens_pos[7:15, 3, 2] = 0.15  # RightAnkle
+    xsens_pos[7:15, 4, 2] = 0.15  # RightToe
+    xsens_motion = _make_source_motion(
+        ["Hips", "LeftAnkle", "LeftToe", "RightAnkle", "RightToe"],
+        [None, "Hips", "LeftAnkle", "Hips", "RightAnkle"],
+        xsens_pos,
+        fps=fps,
+    )
+    mask_xsens, src_xsens = _resolve_contact_mask(
+        n_frames=n,
+        fps=fps,
+        foot_z_min=foot_z_min,
+        ground_z=0.0,
+        source_motion=xsens_motion,
+        source_contact=None,
+        is_r2r=False,
+    )
+    assert src_xsens == "source_h2r"
+    assert mask_xsens[:, 0].all()
+    assert not mask_xsens[7:15, 1].any()
+    assert mask_xsens[:6, 1].all()
+
+    # End-to-end check through evaluate_retargeted_motion with Xsens source motion.
+    res_xsens = evaluate_retargeted_motion(
+        mini_biped, _wrap(_standing_joint_q(n), fps=fps), source_motion=xsens_motion
+    )
+    assert res_xsens.contact_source == "source_h2r"
+    assert res_xsens.source_contact_foot_frames == int(np.count_nonzero(mask_xsens))
+    assert res_xsens.float_rate_5mm == pytest.approx(0.0)
+    assert res_xsens.false_attachment_proxy_rate_5mm == pytest.approx(1.0)
+
+
+def test_source_referenced_float_p95_longest_run_and_false_attachment(mini_biped):
+    n = 10
+    contact = np.ones((n, 2), dtype=bool)
+    q = _standing_joint_q(n, root_z=0.44)
+
+    # 20 valid stance foot-frames:
+    # - 10 at 0 mm (frames 0..4, both feet)
+    # - 4 at 8 mm (frames 5..6, both feet): >5mm only
+    # - 5 at 20 mm (frames 7..8 both feet + frame 9 right): >5mm and >10mm
+    # - 1 at 40 mm (frame 9 left): >5mm, >10mm, and >30mm
+    for f in (5, 6):
+        _set_flat_foot_lift(q, f, 0, 0.008)
+        _set_flat_foot_lift(q, f, 1, 0.008)
+    for f in (7, 8):
+        _set_flat_foot_lift(q, f, 0, 0.020)
+        _set_flat_foot_lift(q, f, 1, 0.020)
+    _set_flat_foot_lift(q, 9, 0, 0.040)
+    _set_flat_foot_lift(q, 9, 1, 0.020)
+
+    res = evaluate_retargeted_motion(mini_biped, _wrap(q), source_contact=contact)
+    assert res.source_contact_foot_frames == 20
+    assert res.float_rate_5mm == pytest.approx(10.0 / 20.0)
+    assert res.float_rate_10mm == pytest.approx(6.0 / 20.0)
+    assert res.float_rate_30mm == pytest.approx(1.0 / 20.0)
+    assert res.float_rate == pytest.approx(1.0 / 20.0)  # legacy field preserved
+    assert res.stance_gap_p95_mm == pytest.approx(21.0, abs=0.1)
+    assert res.longest_float_10mm_per_foot == (3, 3)
+    assert res.longest_float_10mm_frames == 3
+    assert res.false_attachment_proxy_rate_5mm is None
+    assert EMREvalResult(**res.to_dict()) == res
+
+    # Asymmetric per-foot longest consecutive float > 10mm + mixed swing false attachment proxy.
+    q_asym = _standing_joint_q(8, root_z=0.44)
+    c_asym = np.ones((8, 2), dtype=bool)
+    # Left foot: float > 10mm on frames 0..1 (run 2), swing on frame 2 (lifted 40 mm),
+    c_asym[2, 0] = False
+    c_asym[6, 0] = False
+    for f in (0, 1, 3, 4, 5):
+        _set_flat_foot_lift(q_asym, f, 0, 0.020)
+    _set_flat_foot_lift(q_asym, 2, 0, 0.040)
+    # Right foot: float > 10mm on frames 1..5 (run 5), all stance.
+    for f in (1, 2, 3, 4, 5):
+        _set_flat_foot_lift(q_asym, f, 1, 0.020)
+
+    res_asym = evaluate_retargeted_motion(mini_biped, _wrap(q_asym), source_contact=c_asym)
+    assert res_asym.source_contact_foot_frames == 14
+    assert res_asym.longest_float_10mm_per_foot == (3, 5)
+    assert res_asym.longest_float_10mm_frames == 5
+    # Two swing foot-frames: frame 2 left (40 mm, clear) and frame 6 left (0 mm, attached).
+    assert res_asym.false_attachment_proxy_rate_5mm == pytest.approx(0.5)
+
+    c_left_only = np.zeros((8, 2), dtype=bool)
+    c_left_only[:, 0] = c_asym[:, 0]
+    res_left = evaluate_retargeted_motion(mini_biped, _wrap(q_asym), source_contact=c_left_only)
+    assert res_left.longest_float_10mm_per_foot == (3, None)
+    assert res_left.longest_float_10mm_frames == 3
+
+    # Penetration clamps stance gap at 0 mm (while floor penetration still reports 10 mm).
+    res_pen = evaluate_retargeted_motion(
+        mini_biped,
+        _wrap(_standing_joint_q(6, root_z=0.43)),
+        source_contact=np.ones((6, 2), dtype=bool),
+    )
+    assert res_pen.stance_gap_p95_mm == pytest.approx(0.0, abs=1e-4)
+    assert res_pen.foot_floor_pen_max_mm == pytest.approx(10.0, abs=0.1)
+
+
+def test_none_semantics_for_robot_self_and_empty_source_contacts(mini_biped):
+    n = 8
+    q = _standing_joint_q(n, root_z=0.44)
+
+    res_self = evaluate_retargeted_motion(mini_biped, _wrap(q))
+    assert res_self.contact_source == "robot_self"
+    assert res_self.source_contact_foot_frames is None
+    assert res_self.float_rate_5mm is None
+    assert res_self.float_rate_10mm is None
+    assert res_self.float_rate_30mm is None
+    assert res_self.stance_gap_p95_mm is None
+    assert res_self.longest_float_10mm_frames is None
+    assert res_self.longest_float_10mm_per_foot is None
+    assert res_self.false_attachment_proxy_rate_5mm is None
+    assert res_self.same_point_slide_mm is None
+    assert res_self.same_point_slide_mps is None
+    # Legacy fields remain populated.
+    assert res_self.foot_contact_at_2cm == pytest.approx(1.0)
+    assert res_self.float_rate == pytest.approx(0.0)
+
+    empty = np.zeros((n, 2), dtype=bool)
+    res_empty_low = evaluate_retargeted_motion(mini_biped, _wrap(q), source_contact=empty)
+    assert res_empty_low.contact_source == "explicit"
+    assert res_empty_low.source_contact_foot_frames == 0
+    assert res_empty_low.float_rate_5mm is None
+    assert res_empty_low.float_rate_10mm is None
+    assert res_empty_low.float_rate_30mm is None
+    assert res_empty_low.stance_gap_p95_mm is None
+    assert res_empty_low.longest_float_10mm_frames is None
+    assert res_empty_low.longest_float_10mm_per_foot is None
+    assert res_empty_low.same_point_slide_mm is None
+    assert res_empty_low.same_point_slide_mps is None
+    assert res_empty_low.false_attachment_proxy_rate_5mm == pytest.approx(1.0)
+    # Legacy fields remain 0.0.
+    assert res_empty_low.foot_contact_at_2cm == pytest.approx(0.0)
+    assert res_empty_low.float_rate == pytest.approx(0.0)
+
+    res_empty_air = evaluate_retargeted_motion(
+        mini_biped, _wrap(_standing_joint_q(n, root_z=0.50)), source_contact=empty
+    )
+    assert res_empty_air.false_attachment_proxy_rate_5mm == pytest.approx(0.0)
+
+
+def test_same_material_point_slide_translation_rolling(mini_biped):
+    fps = 30.0
+
+    # 1. Pure translation masked by source contact at t (ignores fast swing steps after t=3).
+    n = 8
+    contact = np.zeros((n, 2), dtype=bool)
+    contact[:4, :] = True  # steps 0->1, 1->2, 2->3, 3->4 are masked in
+    q_slide = _standing_joint_q(n, root_z=0.44)
+    q_slide[:5, 0] = np.arange(5, dtype=np.float64) * 0.02  # 20 mm/frame
+    q_slide[5:, 0] = q_slide[4, 0] + np.arange(1, 4, dtype=np.float64) * 0.20  # 200 mm/frame swing
+    res_slide = evaluate_retargeted_motion(
+        mini_biped, _wrap(q_slide, fps=fps), source_contact=contact
+    )
+    assert res_slide.same_point_slide_mm == pytest.approx(20.0, abs=0.1)
+    assert res_slide.same_point_slide_mps == pytest.approx(0.6, abs=1e-3)
+
+    q_float_slide = q_slide.copy()
+    q_float_slide[:, 2] = 0.49  # 50 mm float
+    res_float_slide = evaluate_retargeted_motion(
+        mini_biped, _wrap(q_float_slide, fps=fps), source_contact=contact
+    )
+    assert res_float_slide.foot_slide_mm == pytest.approx(0.0, abs=1e-4)
+    assert res_float_slide.same_point_slide_mm == pytest.approx(20.0, abs=0.1)
+
+    # 2. Pure rigid heel-to-flat roll around grounded heel edge: zero same-point slip,
+    # whereas legacy lowest-centroid slide sees ~100 mm apparent shift.
+    q_roll = _standing_joint_q(2, root_z=0.44)
+    for f, theta in enumerate((-0.20, 0.0)):
+        c_th, s_th = math.cos(theta), math.sin(theta)
+        q_roll[f, 0] = -0.10 - (-0.10 * c_th - 0.04 * s_th)
+        q_roll[f, 2] = 0.40 - (0.10 * s_th - 0.04 * c_th)
+        q_roll[f, 7 + 1] = theta  # left_ankle_pitch
+        q_roll[f, 7 + 3] = theta  # right_ankle_pitch
+    res_roll = evaluate_retargeted_motion(
+        mini_biped, _wrap(q_roll, fps=fps), source_contact=np.ones((2, 2), dtype=bool)
+    )
+    assert res_roll.same_point_slide_mm == pytest.approx(0.0, abs=1e-3)
+    assert res_roll.same_point_slide_mps == pytest.approx(0.0, abs=1e-3)
+    assert res_roll.foot_slide_mm == pytest.approx(100.0, abs=0.5)

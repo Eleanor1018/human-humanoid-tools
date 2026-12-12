@@ -18,12 +18,14 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-__all__ = ["FraxConfig", "HandRetargetMode", "frax_config_for_preset"]
+__all__ = ["ContactMode", "FraxConfig", "HandRetargetMode", "frax_config_for_preset"]
 
+ContactMode = Literal["off", "support", "hierarchical"]
 FloorMode = Literal["spheres", "points"]
 SelfCollisionMode = Literal["spheres", "links", "capsules"]
 HandRetargetMode = Literal["off", "auto", "kp", "hm", "two_stage"]
 
+_VALID_CONTACT_MODES: frozenset[str] = frozenset({"off", "support", "hierarchical"})
 _VALID_FLOOR_MODES: frozenset[str] = frozenset({"spheres", "points"})
 _VALID_SC_MODES: frozenset[str] = frozenset({"spheres", "links", "capsules"})
 _VALID_PROFILES: frozenset[str] = frozenset({"legacy", "emr"})
@@ -94,6 +96,10 @@ class FraxConfig:
             rotations in source space before scaling (auto-disabled for R2R).
         stance_contact: Enable foot contact detection, C^2 stance target
             locking with leg-reach attenuation, and QP ``NoSlipTask``.
+        contact_mode: Opt-in experimental foot-contact mode (``"off"``,
+            ``"support"``, or ``"hierarchical"``). Non-``"off"`` modes require
+            ``profile="emr"``, ``floor=True``, ``floor_mode="points"``, and
+            ``stance_contact=True``.
         contact_speed_fade_mps: Push-off speed fade band (m/s) releasing foot
             stance target lock and ``NoSlipTask`` weights as a grounded foot
             accelerates into swing (``0.0`` disables push-off gating).
@@ -178,6 +184,7 @@ class FraxConfig:
     window_repair_detect_mps3: float = 1350.0
     window_repair_detect_deg_per_s3: float = 270_000.0
     hand_retarget_mode: HandRetargetMode = "off"
+    contact_mode: ContactMode = "off"
     _explicit_fields: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
 
     def __new__(cls, *args: Any, **kwargs: Any) -> FraxConfig:
@@ -202,6 +209,10 @@ class FraxConfig:
             object.__setattr__(self, "_explicit_fields", pending)
         if not isinstance(self.profile, str) or self.profile not in _VALID_PROFILES:
             raise ValueError(f"retarget.frax.profile must be one of {sorted(_VALID_PROFILES)}")
+        if not isinstance(self.contact_mode, str) or self.contact_mode not in _VALID_CONTACT_MODES:
+            raise ValueError(
+                f"retarget.frax.contact_mode must be one of {sorted(_VALID_CONTACT_MODES)}"
+            )
         if not isinstance(self.floor_mode, str) or self.floor_mode not in _VALID_FLOOR_MODES:
             raise ValueError(
                 f"retarget.frax.floor_mode must be one of {sorted(_VALID_FLOOR_MODES)}"
@@ -327,6 +338,21 @@ class FraxConfig:
                 raise ValueError(
                     f"FraxConfig(profile={self.profile!r}) does not expand profile defaults; "
                     f"use FraxConfig.from_profile({self.profile!r})"
+                )
+        if self.contact_mode != "off":
+            missing_reqs: list[str] = []
+            if self.profile != "emr":
+                missing_reqs.append("profile='emr'")
+            if not self.floor:
+                missing_reqs.append("floor=True")
+            if self.floor_mode != "points":
+                missing_reqs.append("floor_mode='points'")
+            if not self.stance_contact:
+                missing_reqs.append("stance_contact=True")
+            if missing_reqs:
+                raise ValueError(
+                    f"retarget.frax.contact_mode={self.contact_mode!r} requires "
+                    + ", ".join(missing_reqs)
                 )
 
     @classmethod
@@ -475,6 +501,20 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
                 f"got {block['profile']!r}"
             )
         values["profile"] = prof
+    if "contact_mode" in block:
+        raw_cm = block["contact_mode"]
+        if not isinstance(raw_cm, str):
+            raise ValueError(
+                f"retarget.frax.contact_mode must be one of {sorted(_VALID_CONTACT_MODES)}, "
+                f"got {raw_cm!r}"
+            )
+        cm = raw_cm.strip().lower()
+        if cm not in _VALID_CONTACT_MODES:
+            raise ValueError(
+                f"retarget.frax.contact_mode must be one of {sorted(_VALID_CONTACT_MODES)}, "
+                f"got {raw_cm!r}"
+            )
+        values["contact_mode"] = cm
     if "floor_mode" in block:
         fm = str(block["floor_mode"]).strip().lower()
         if fm not in _VALID_FLOOR_MODES:
@@ -560,6 +600,7 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "steps_per_frame",
         "arm_frames",
         "stance_contact",
+        "contact_mode",
         "scale_normalize_weights",
         "promote_shoulder_r_body",
         "topology_joint_damping",

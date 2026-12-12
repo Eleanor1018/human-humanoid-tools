@@ -75,6 +75,7 @@ __all__ = [
 
 ROBOT_CONTACT_HEIGHT_M = 0.02
 FLOAT_HEIGHT_M = 0.03
+FALSE_ATTACHMENT_PROXY_HEIGHT_M = 0.005
 FLOOR_PEN_THRESHOLDS_MM: tuple[int, ...] = (1, 2, 3, 5, 10)
 SELF_PEN_THRESHOLDS_MM: tuple[int, ...] = (1, 10)
 LIMIT_TOL_RAD = 1e-3
@@ -221,6 +222,19 @@ class EMREvalResult:
     contact_at_2mm: float | None = None
     contact_at_5mm: float | None = None
     obj_pen_max_mm: float | None = None
+
+    # Source-referenced contact quality metrics (None when source labels are
+    # unavailable ("robot_self") or the evaluated source subset is empty)
+    source_contact_foot_frames: int | None = None
+    float_rate_5mm: float | None = None
+    float_rate_10mm: float | None = None
+    float_rate_30mm: float | None = None
+    stance_gap_p95_mm: float | None = None
+    longest_float_10mm_frames: int | None = None
+    longest_float_10mm_per_foot: tuple[int | None, int | None] | None = None
+    false_attachment_proxy_rate_5mm: float | None = None
+    same_point_slide_mm: float | None = None
+    same_point_slide_mps: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1310,18 +1324,21 @@ def evaluate_retargeted_motion(
                             proxy_self_gaps.append(max(0.0, (cap_d - best_d) * 1e3))
                 self_excess_pen[sc_idx] = worst_excess
 
+    foot_same_pt_disp = np.full((max(n_frames - 1, 0), 2), np.nan, dtype=np.float64)
     # Vectorized exact floor lower envelopes across all T frames: convex hulls for polyhedra
     # + analytic support for curved primitives (bit-equivalent to per-frame evaluation).
     if n_frames > 0:
         for side_idx, side_bids in enumerate((left_foot_bids, right_foot_bids)):
             side_chunks: list[NDArray[np.float64]] = []
-            for bid in side_bids:
+            hull_chunks: list[NDArray[np.float64]] = []
+            for bid in sorted(side_bids):
                 r_b_all = body_world_rot[:, bid]
                 p_b_all = body_world_pos[:, bid]
                 pts = body_hull_pts.get(bid)
                 if pts is not None and pts.shape[0] > 0:
                     world_pts = np.einsum("tab,pb->tpa", r_b_all, pts) + p_b_all[:, None, :]
                     side_chunks.append(world_pts)
+                    hull_chunks.append(world_pts)
                 for tag, c_b, r_b, sz in body_prims.get(bid, ()):
                     _, p_w_batch = _prim_lowest_world_points_batch(
                         tag, c_b, r_b, sz, r_b_all, p_b_all
@@ -1336,6 +1353,16 @@ def evaluate_retargeted_motion(
                 best_xy = np.sum(pooled[:, :, :2] * near[:, :, None], axis=1) / counts[:, None]
                 foot_z_min[:, side_idx] = best_z
                 foot_xy_low[:, side_idx] = best_xy
+            if hull_chunks and n_frames > 1:
+                hull_pooled = (
+                    hull_chunks[0] if len(hull_chunks) == 1 else np.concatenate(hull_chunks, axis=1)
+                )  # (T, N_hull, 3)
+                # Track the lowest hull vertex at frame t using the same local point at t+1.
+                low_idx = np.argmin(hull_pooled[:-1, :, 2], axis=1)
+                t_idx = np.arange(n_frames - 1)
+                p_t = hull_pooled[t_idx, low_idx, :2]
+                p_next = hull_pooled[t_idx + 1, low_idx, :2]
+                foot_same_pt_disp[:, side_idx] = np.linalg.norm(p_next - p_t, axis=-1)
 
         for bid in body_nonfoot_bids:
             r_b_all = body_world_rot[:, bid]
@@ -1422,6 +1449,57 @@ def evaluate_retargeted_motion(
     else:
         foot_slide_mm = 0.0
         foot_slide_mps = 0.0
+
+    # Source-referenced contact quality metrics (Phase 7A). Never report zero when
+    # source labels are missing ("robot_self") or the evaluated subset is empty.
+    has_source_labels = contact_source != "robot_self"
+    source_contact_foot_frames: int | None = None
+    float_rate_5mm: float | None = None
+    float_rate_10mm: float | None = None
+    float_rate_30mm: float | None = None
+    stance_gap_p95_mm: float | None = None
+    longest_float_10mm_frames: int | None = None
+    longest_float_10mm_per_foot: tuple[int | None, int | None] | None = None
+    false_attachment_proxy_rate_5mm: float | None = None
+    same_point_slide_mm: float | None = None
+    same_point_slide_mps: float | None = None
+
+    if has_source_labels:
+        valid_contact_count = int(np.count_nonzero(valid_contact))
+        source_contact_foot_frames = valid_contact_count
+        if valid_contact_count > 0:
+            stance_above = foot_above[valid_contact]
+            float_rate_5mm = float(np.mean(stance_above > 0.005))
+            float_rate_10mm = float(np.mean(stance_above > 0.010))
+            float_rate_30mm = float_rate
+            stance_gap_p95_mm = float(np.percentile(np.maximum(0.0, stance_above) * 1e3, 95))
+            per_foot_runs: list[int | None] = []
+            for side_idx in range(2):
+                side_valid = valid_contact[:, side_idx]
+                if np.any(side_valid):
+                    side_float10 = side_valid & (foot_above[:, side_idx] > 0.010)
+                    runs = _contact_intervals(side_float10, 1)
+                    per_foot_runs.append(max((b - a for a, b in runs), default=0))
+                else:
+                    per_foot_runs.append(None)
+            longest_float_10mm_per_foot = (per_foot_runs[0], per_foot_runs[1])
+            longest_float_10mm_frames = max(r for r in per_foot_runs if r is not None)
+
+        # Kinematic proxy for swing/airborne false attachment: fraction of source
+        # non-contact foot-frames whose foot bottom stays within 5 mm of the floor.
+        valid_noncontact = (~contact_mask) & np.isfinite(foot_above)
+        if np.any(valid_noncontact):
+            false_attachment_proxy_rate_5mm = float(
+                np.mean(foot_above[valid_noncontact] <= FALSE_ATTACHMENT_PROXY_HEIGHT_M)
+            )
+
+        # Independent same-material-point horizontal slide masked by source at t.
+        if n_frames > 1:
+            valid_same_pt = contact_mask[:-1] & np.isfinite(foot_same_pt_disp)
+            if np.any(valid_same_pt):
+                same_pt_steps = foot_same_pt_disp[valid_same_pt]
+                same_point_slide_mm = float(np.mean(same_pt_steps) * 1e3)
+                same_point_slide_mps = float(np.mean(same_pt_steps) * fps)
 
     # Tracking fidelity (MPJPE, g-MPJPE, Z-aligned g-MPJPE, root drift, limb direction errors).
     trace = raw_ik_targets if raw_ik_targets is not None else retargeted.ik_targets
@@ -1577,6 +1655,16 @@ def evaluate_retargeted_motion(
         float_rate=float_rate,
         foot_slide_mm=foot_slide_mm,
         foot_slide_mps=foot_slide_mps,
+        source_contact_foot_frames=source_contact_foot_frames,
+        float_rate_5mm=float_rate_5mm,
+        float_rate_10mm=float_rate_10mm,
+        float_rate_30mm=float_rate_30mm,
+        stance_gap_p95_mm=stance_gap_p95_mm,
+        longest_float_10mm_frames=longest_float_10mm_frames,
+        longest_float_10mm_per_foot=longest_float_10mm_per_foot,
+        false_attachment_proxy_rate_5mm=false_attachment_proxy_rate_5mm,
+        same_point_slide_mm=same_point_slide_mm,
+        same_point_slide_mps=same_point_slide_mps,
         mpjpe_mm=mpjpe_mm,
         g_mpjpe_mm=g_mpjpe_mm,
         g_mpjpe_z_aligned_mm=g_mpjpe_z_aligned_mm,
@@ -1719,8 +1807,8 @@ def _resolve_contact_mask(
                         return i
             return None
 
-        la = _find(("left_ankle", "leftfoot", "l_ankle", "lankle"))
-        ra = _find(("right_ankle", "rightfoot", "r_ankle", "rankle"))
+        la = _find(("left_ankle", "leftankle", "leftfoot", "l_ankle", "lankle"))
+        ra = _find(("right_ankle", "rightankle", "rightfoot", "r_ankle", "rankle"))
         if la is not None and ra is not None:
             pos = np.asarray(source_motion.positions[:n_frames], dtype=np.float64)
             toes: tuple[int, ...] = ()
