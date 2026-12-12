@@ -174,7 +174,10 @@ def test_point_frames_reproduce_mujoco_points(toy, calibration, base_motion) -> 
 
 def test_flat_terrain_walk_tracks_and_stays_in_limits(toy, calibration, base_motion) -> None:
     motion = _walk(base_motion)
+    # An explicit legacy scene policy retains its sphere and foot-stick configuration.
     pipe = _pipeline(toy, motion, calibration)
+    assert pipe.frax_config.profile == "legacy"
+    assert pipe.frax_config.contact_mode == "off"
     result = pipe.run(motion)
     meta = result.meta
 

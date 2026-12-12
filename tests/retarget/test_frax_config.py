@@ -82,7 +82,7 @@ def test_invalid_yaml_values_name_the_key(tmp_path: Path, block, message: str) -
 def test_unknown_yaml_keys_are_logged(tmp_path: Path, caplog) -> None:
     with caplog.at_level(logging.WARNING):
         config = frax_config_for_preset(_preset(tmp_path, {"regularisation": 0.2}))
-    assert config == FraxConfig()
+    assert config == FraxConfig.from_profile("emr")
     assert "regularisation" in caplog.text
 
 

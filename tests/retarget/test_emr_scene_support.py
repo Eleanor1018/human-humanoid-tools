@@ -307,6 +307,11 @@ def test_contact_mode_rejects_hierarchical_and_incompatible_modes(
                 foot_anti_slip_mode=bad_anti_slip,
             )
 
+    # An explicit legacy anti-slip task overrides only the inherited default.
+    custom = _pipeline(toy, motion, calibration, frax=base_cfg, foot_anti_slip_mode="stick")
+    assert custom.frax_config.contact_mode == "off"
+    assert base_cfg.contact_mode == "support"
+
     # Off path remains accepted across all anti-slip modes.
     pipe_off = _pipeline(
         toy,

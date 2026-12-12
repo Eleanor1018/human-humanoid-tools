@@ -115,7 +115,10 @@ def _scaler_for_walk(motion: Motion) -> ScalerConfig:
 
 
 @pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
-def test_frax_pipeline_phase2_emr_single_batch_and_r2r_policies(tmp_path: Path):
+@pytest.mark.parametrize("contact_mode", ["off", None], ids=["phase2", "default"])
+def test_frax_pipeline_phase2_emr_single_batch_and_r2r_policies(
+    tmp_path: Path, contact_mode: str | None
+):
     from hhtools.retarget.frax_backend import FraxPipeline
     from tests.retarget.frax_toy_robot import write_toy_robot
 
@@ -125,7 +128,7 @@ def test_frax_pipeline_phase2_emr_single_batch_and_r2r_policies(tmp_path: Path):
     pipe_cfg = PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0)
 
     # 1. Full Phase 2 EMR profile (H2R): 2-step QP + NoSlip+Plant + ArmFrames + SCA + weight norm.
-    emr_cfg = FraxConfig.from_profile("emr", frame_bucket=32)
+    emr_cfg = FraxConfig.from_profile("emr", frame_bucket=32, contact_mode=contact_mode)
     pipe_emr = FraxPipeline(
         toy,
         scaler_config=scaler_cfg,
@@ -146,7 +149,18 @@ def test_frax_pipeline_phase2_emr_single_batch_and_r2r_policies(tmp_path: Path):
     assert meta["preprocess_policy"]["enable_stance_target_lock"] is True
     assert meta["preprocess_policy"]["enable_feet_stabilizer"] is False
     assert meta["postprocess_policy"]["enable_per_frame_foot_height_clamp"] is False
-    assert "max_slack" in meta and np.isfinite(meta["max_slack"]) and meta["max_slack"] < 0.05
+    assert np.isfinite(meta["max_slack"])
+    if contact_mode == "off":
+        # Preserve the Phase 2 bound for the original set of inequalities.
+        assert "support_contact" not in meta["constraints"]
+        assert meta["max_slack"] < 0.05
+    else:
+        # The maximum now includes the extra elastic contact velocity rows.
+        assert meta["contact_mode"] == "support"
+        assert "support_contact" in meta["constraints"]
+        assert meta["qp_converged_ratio"] == 1.0
+        assert meta["max_slack"] < 0.13  # 0.12436 on this synthetic walk
+
     assert "mean_active_rows" in meta and meta["mean_active_rows"] >= 0.0
     # Astra P2-provenance: complete config & pre-solve datum provenance recorded.
     assert "floor_margin" in meta

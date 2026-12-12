@@ -359,7 +359,7 @@ class FraxSceneConfig:
     @classmethod
     def from_profile(
         cls,
-        profile: Literal["legacy", "emr"] = "legacy",
+        profile: Literal["legacy", "emr"] = "emr",
         **overrides: Any,
     ) -> FraxSceneConfig:
         """Build a :class:`FraxSceneConfig` from a named profile with explicit overrides."""
@@ -1768,26 +1768,19 @@ class FraxScenePipeline:
                 terrain_foot_target_surface="columns",
             ),
         )
-        if self._is_r2r:
-            if frax_config is not None:
-                hmode = getattr(frax_config, "hand_retarget_mode", "off")
-                if hmode != "off":
-                    raise ValueError(
-                        "hand_retarget_mode is only supported for H2R retargeting, not R2R "
-                        f"(got {hmode!r})"
-                    )
-                self.frax_config = frax_config
-            else:
-                preset_cfg = frax_config_for_preset(robot.preset)
-                self.frax_config = (
-                    preset_cfg.with_overrides(hand_retarget_mode="off")
-                    if preset_cfg.hand_retarget_mode != "off"
-                    else preset_cfg
-                )
-        else:
-            self.frax_config = (
-                frax_config if frax_config is not None else frax_config_for_preset(robot.preset)
+        if frax_config is None:
+            # An explicit legacy scene policy expects matching collision primitives.
+            # Keep a robot's own profile authoritative when present.
+            fallback = scene_config.profile if scene_config is not None else "emr"
+            frax_config = frax_config_for_preset(robot.preset, default_profile=fallback)
+            if self._is_r2r and frax_config.hand_retarget_mode != "off":
+                frax_config = frax_config.with_overrides(hand_retarget_mode="off")
+        elif self._is_r2r and getattr(frax_config, "hand_retarget_mode", "off") != "off":
+            raise ValueError(
+                "hand_retarget_mode is only supported for H2R retargeting, not R2R "
+                f"(got {frax_config.hand_retarget_mode!r})"
             )
+        self.frax_config = frax_config
         if scene_config is not None:
             self.scene_config = scene_config
         else:
@@ -1797,6 +1790,14 @@ class FraxScenePipeline:
             self.scene_config = (
                 FraxSceneConfig.from_profile("emr") if resolved_prof == "emr" else FraxSceneConfig()
             )
+        # A supplied scene policy can deliberately opt out of the no-slip task.
+        # Respect that policy for inherited defaults, but reject a contradictory pin.
+        if (
+            self.scene_config.foot_anti_slip_mode != "no_slip"
+            and self.frax_config.contact_mode == "support"
+            and self.frax_config._contact_mode_implicit
+        ):
+            self.frax_config = self.frax_config.with_overrides(contact_mode="off")
         _validate_scene_contact_mode(self.frax_config, self.scene_config)
         # Collision spheres are needed for the terrain barrier even with the flat floor off.
         # Keep full finger collision geometry until a motion's actual planned hand sides are known.

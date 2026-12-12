@@ -129,7 +129,10 @@ def _make_dummy_pipeline(
 def test_contact_mode_defaults_and_direct_emr_use() -> None:
     assert FraxConfig().contact_mode == "off"
     assert FraxConfig.from_profile("legacy").contact_mode == "off"
-    assert FraxConfig.from_profile("emr").contact_mode == "off"
+    assert FraxConfig.from_profile().profile == "emr"
+    assert FraxConfig.from_profile().contact_mode == "support"
+    assert FraxConfig.from_profile("emr").contact_mode == "support"
+    assert FraxConfig.from_profile("emr", contact_mode="off").contact_mode == "off"
 
     cfg_sup = FraxConfig.from_profile("emr", contact_mode="support")
     cfg_hier = FraxConfig.from_profile("emr", contact_mode="hierarchical")
@@ -191,13 +194,21 @@ def test_contact_mode_yaml_parsing_overrides_and_solver_cache_identity() -> None
     with pytest.raises(ValueError, match="contact_mode"):
         cfg_sup.with_overrides(profile="legacy")
 
-    # Invalid YAML values (including booleans) fail loudly.
+    # YAML contact_mode without profile resolves under default EMR; legacy + support fails loudly.
+    cfg_yaml_default = frax_config_for_preset(_preset_with_frax({"contact_mode": "support"}))
+    assert cfg_yaml_default.profile == "emr"
+    assert cfg_yaml_default.contact_mode == "support"
+    cfg_yaml_off = frax_config_for_preset(_preset_with_frax({"contact_mode": "off"}))
+    assert cfg_yaml_off.profile == "emr"
+    assert cfg_yaml_off.contact_mode == "off"
+
+    # Invalid YAML values (including booleans) and legacy+support fail loudly.
     with pytest.raises(ValueError, match="contact_mode"):
         frax_config_for_preset(_preset_with_frax({"profile": "emr", "contact_mode": False}))
     with pytest.raises(ValueError, match="contact_mode"):
         frax_config_for_preset(_preset_with_frax({"profile": "emr", "contact_mode": "bad"}))
     with pytest.raises(ValueError, match="contact_mode"):
-        frax_config_for_preset(_preset_with_frax({"contact_mode": "support"}))
+        frax_config_for_preset(_preset_with_frax({"profile": "legacy", "contact_mode": "support"}))
 
     # Solver cache identity distinguishes off / support / hierarchical after key normalization.
     def _solver_key(cfg: FraxConfig) -> FraxConfig:
@@ -475,7 +486,7 @@ def test_pipeline_clip_job_decouples_plant_w_from_reach_and_preserves_off_path()
         scaler=SimpleNamespace(),  # type: ignore[arg-type]
     )
 
-    pipe_off = _make_dummy_pipeline(FraxConfig.from_profile("emr"))
+    pipe_off = _make_dummy_pipeline(FraxConfig.from_profile("emr", contact_mode="off"))
     job_off = pipe_off._clip_job(motion, prepared, "bvh")
     assert "support_mode" not in job_off.frames
     assert np.array_equal(job_off.frames["plant_w"], job_off.frames["contact_w"])

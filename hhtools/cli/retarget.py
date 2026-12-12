@@ -578,16 +578,16 @@ def retarget(
         None,
         "--frax-profile",
         help=(
-            "Flat FRAX only: solver profile ('legacy' or 'emr'; default: robot.yaml / legacy). "
-            "Scene clips use FraxScenePipeline."
+            "FRAX profile for flat and scene clips ('emr' or 'legacy'). "
+            "Defaults to the robot preset, then emr."
         ),
     ),
     frax_contact_mode: str | None = typer.Option(
         None,
         "--frax-contact-mode",
         help=(
-            "FRAX foot contact ('off', 'support', 'hierarchical'). Requires the EMR profile "
-            "when enabled. Hierarchical solving is available for flat motion only."
+            "FRAX foot contact. EMR uses support by default. Use off for the previous "
+            "behavior or hierarchical for experimental flat-motion priority solving."
         ),
     ),
     window_repair: bool | None = typer.Option(
@@ -631,6 +631,8 @@ def retarget(
     if frax_profile is not None:
         from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
 
+        if backend != "frax":
+            raise typer.BadParameter("--frax-profile requires --backend frax")
         norm_prof = frax_profile.strip().lower()
         if norm_prof not in PROFILE_EXPANSIONS:
             raise typer.BadParameter(
@@ -784,6 +786,9 @@ def retarget(
             overrides["hand_retarget_mode"] = hand_retarget_mode
         try:
             frax_config = frax_config_for_preset(preset, **overrides)
+            typer.echo(
+                f"[frax] profile={frax_config.profile} contact={frax_config.contact_mode}"
+            )
         except ValueError as err:
             raise typer.BadParameter(str(err)) from err
 
@@ -1146,7 +1151,7 @@ def interaction_mesh_run(
         "--frax-contact-mode",
         help=(
             "FRAX foot contact for scenes ('off' or 'support'). "
-            "Enable with --solver frax --frax-profile emr."
+            "Defaults to support for EMR and off for legacy."
         ),
     ),
     hand_retarget_mode: str | None = typer.Option(
