@@ -805,6 +805,7 @@ class _Solver:
             slack_blocks: list[NDArray] = []
             active_blocks: list[NDArray] = []
             ruiz_blocks: list[NDArray] = []
+            hierarchy_blocks: list[NDArray] = []
 
             for b in range(n_blocks):
                 s0 = b * tape_block
@@ -831,6 +832,8 @@ class _Solver:
                 slack_blocks.append(np.asarray(info_blk.max_slack))
                 active_blocks.append(np.asarray(info_blk.active_rows))
                 ruiz_blocks.append(np.asarray(info_blk.qp_ruiz_fallback))
+                if self.contact_mode == "hierarchical":
+                    hierarchy_blocks.append(_hierarchy_counts(info_blk))
 
             lane_q = np.concatenate(q_blocks, axis=0)
             lane_conv = np.concatenate(conv_blocks, axis=0)
@@ -840,6 +843,7 @@ class _Solver:
             lane_slack = np.concatenate(slack_blocks, axis=0)
             lane_active = np.concatenate(active_blocks, axis=0)
             lane_ruiz = np.concatenate(ruiz_blocks, axis=0)
+            hierarchy = np.concatenate(hierarchy_blocks) if hierarchy_blocks else None
 
             out_lane: list[tuple[int, NDArray[np.float64], dict[str, object]]] = []
             for clip_idx, span_off, t_len, pos_in_lane in clip_spans:
@@ -874,6 +878,8 @@ class _Solver:
                     "packed_tape": True,
                     "tape_block": int(tape_block),
                 }
+                if hierarchy is not None:
+                    diag_clip.update(_hierarchy_stats(hierarchy[st_a:st_b]))
                 out_lane.append((clip_idx, q_clip, diag_clip))
             return out_lane
 
@@ -976,6 +982,9 @@ class _Solver:
                         else np.zeros_like(step_fb_np)
                     )
                     k_steps_b = max(1, int(self.steps_per_frame))
+                    hierarchy = (
+                        _hierarchy_counts(infos_b) if self.contact_mode == "hierarchical" else None
+                    )
                     for slot, clip_idx in enumerate(group):
                         t_len = lengths[clip_idx]
                         real_steps = max(t_len - 1, 0)
@@ -1013,6 +1022,8 @@ class _Solver:
                                 else 0.0
                             ),
                         }
+                        if hierarchy is not None:
+                            diags[clip_idx].update(_hierarchy_stats(hierarchy[slot, :real_steps]))
                 elapsed = time.perf_counter() - start
                 return [q for q in qs if q is not None], diags, compile_s, elapsed
 
@@ -3130,6 +3141,8 @@ class FraxPipeline(IKPipelineBase):
                 "max_slack": float(diag["max_slack"]),
                 "mean_active_rows": float(diag["mean_active_rows"]),
             }
+            if solver.contact_mode == "hierarchical":
+                stats.update({k: diag.get(k, 0) for k in _HIERARCHY_COUNTERS})
             if solver.resolved_qp_weights is not None:
                 stats["resolved_qp_weights"] = solver.resolved_qp_weights.to_dict()
             q = self._maybe_window_repair(solver, q, job, stats)
@@ -3204,6 +3217,8 @@ class FraxPipeline(IKPipelineBase):
                 k: list(v) for k, v in sorted((job.promoted_shoulder_r_body or {}).items())
             },
         }
+        if solver.contact_mode == "hierarchical":
+            stats.update(_hierarchy_stats(_hierarchy_counts(infos)[:real_steps]))
         if hasattr(infos, "max_slack"):
             stats["max_slack"] = (
                 float(np.max(np.asarray(infos.max_slack)[:real_steps])) if real_steps > 0 else 0.0
@@ -3419,6 +3434,8 @@ class FraxPipeline(IKPipelineBase):
                         batch_stats["init_fallback"] = diag["init_fallback"]
                         batch_stats["qp_converged_ratio"] = diag["qp_converged_ratio"]
                         batch_stats["qp_max_iterations"] = diag["qp_max_iterations"]
+                        if solver.contact_mode == "hierarchical":
+                            batch_stats.update({k: diag.get(k, 0) for k in _HIERARCHY_COUNTERS})
                         if "qp_ruiz_fallbacks" in diag:
                             batch_stats["qp_ruiz_fallbacks"] = diag["qp_ruiz_fallbacks"]
                         if "qp_ruiz_fallback_rate" in diag:
@@ -3574,6 +3591,18 @@ def _sanitize_nonfinite_frames(q: NDArray[np.float64], q_default: Any) -> int:
         q[t] = q[t - 1] if t > 0 else fallback
     _log.warning("FRAX solver produced %d non-finite frame(s); applied last-finite fallback", count)
     return count
+
+
+_HIERARCHY_COUNTERS = ("qp_hierarchy_attempts", "qp_hierarchy_fallbacks")
+
+
+def _hierarchy_counts(infos: Any) -> NDArray:
+    return np.stack([np.asarray(getattr(infos, k)) for k in _HIERARCHY_COUNTERS], axis=-1)
+
+
+def _hierarchy_stats(counts: NDArray) -> dict[str, int]:
+    """Count substeps in the clip span, excluding tape padding and initialization."""
+    return dict(zip(_HIERARCHY_COUNTERS, map(int, counts.sum(axis=0)), strict=True))
 
 
 def _notify(callback: Callable[[int, int], None] | None, done: int, total: int) -> None:
