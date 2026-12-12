@@ -73,6 +73,12 @@ _TOOLS = (
 
 _OPEN = (
     HomeEntry(
+        "Terminal",
+        "Preview and run a foot-contact retarget.",
+        "hhtools tui",
+        "CLI",
+    ),
+    HomeEntry(
         "WebUI",
         "Launch the browser workspace.",
         "hhtools web",
