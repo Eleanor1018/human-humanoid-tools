@@ -27,7 +27,7 @@
 
 | 工作流 | 流程 |
 |--------|------|
-| **人&#8288;体&nbsp;→&nbsp;机&#8288;器&#8288;人** | 加载动作 → 选择预标定机器人 → 重映射 → 导出。默认采用 **FRAX（EMR，默认启用足底支撑）**，支持胶囊/SDF 碰撞保护、`--window-repair` 单帧跳变修复、地形与物体交互（HOI/HSI）及灵巧手重定向；同时保留经典 FRAX、Newton IK 与 MPC-SQP 交互网格可选。 |
+| **人&#8288;体&nbsp;→&nbsp;机&#8288;器&#8288;人** | 加载动作 → 选择预标定机器人 → 重映射 → 导出。默认采用 **FRAX（EMR 配置）**，支持胶囊/SDF 碰撞保护、`--window-repair` 单帧跳变修复、地形与物体交互（HOI/HSI）及灵巧手重定向；同时保留经典 FRAX、Newton IK 与 MPC-SQP 交互网格可选。 |
 | **机&#8288;器&#8288;人&nbsp;→&nbsp;机&#8288;器&#8288;人** | 把已有的机器人轨迹（CSV、PKL、IsaacLab NPZ）重映射到新的 URDF，并支持交互片段的精修物体轨迹导出。 |
 | **实&#8288;时&#8288;遥&#8288;操** | 通过 `hhtools teleop` 或 `/ws/teleop` 流式接入人体姿态，亚毫秒级因果微分 IK 求解并支持灵巧手联动。 |
 | **视&#8288;频&nbsp;→&nbsp;动&#8288;作** | 用官方 [GVHMR](docs/gvhmr_cn.md) 从视频生成动作，并登记到动作库（可选，需要 CUDA）。 |
@@ -73,7 +73,6 @@ Linux 和 Windows 在有 NVIDIA GPU（CUDA 12）时会使用 GPU 加速。更小
 | **桌面版** | 上手最快，无需命令行 | 应用菜单或 `hhtools-desktop` |
 | **WebUI** | 在工作站或服务器上交互操作 | `uv run hhtools web` |
 | **CLI** | 大规模数据集、SSH 与脚本 | `uv run hhtools ...` |
-| **终端交互** | 预览和执行本地人体到机器人重定向，选择足底接触模式 | [`hhtools tui`](docs/agent.md#frax-contact-and-the-local-tui) |
 | **Agent** | 脚本化的 H2R、无场景 R2R 与批处理（WebUI 功能的子集） | [`hhtools agent` / `hhtools-mcp`](docs/agent.md) |
 
 ## 文档
