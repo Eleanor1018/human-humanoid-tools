@@ -88,7 +88,10 @@ from hhtools.retarget.frax_backend.smoother import (  # noqa: E402
     gate_and_project_violated_windows,
     smooth_trajectory_banded,
 )
-from hhtools.retarget.frax_backend.solvers import fps_gain_policy  # noqa: E402
+from hhtools.retarget.frax_backend.solvers import (  # noqa: E402
+    _initial_contact_ref,
+    fps_gain_policy,
+)
 from hhtools.retarget.frax_backend.stance import contact_weights, make_no_slip_task  # noqa: E402
 from hhtools.retarget.frax_backend.terrain import (  # noqa: E402
     FootStickConstraint,
@@ -987,6 +990,7 @@ def _support_contact_guard_gaps(
     grid: Any | None,
     surface_margin: float,
     band_m: float,
+    sole_target_normal: NDArray[np.float64] | None = None,
 ) -> NDArray[np.float64]:
     """Per-point lower-bound and distinct per-foot stance upper-bound / slip gaps.
 
@@ -1002,9 +1006,19 @@ def _support_contact_guard_gaps(
     d = sup_pts[..., 2] - surf_z - float(surface_margin)  # (T, M); negative = penetrates
     parts: list[NDArray[np.float64]] = [d]
 
+    # Match support._contact_basis, including its fallback on invalid/steep
+    # tread estimates. Penetration is still checked against vertical columns.
+    normals = None
+    if grid is not None and sole_target_normal is not None:
+        raw = np.asarray(sole_target_normal, dtype=np.float64)
+        valid = np.isfinite(raw).all(axis=-1) & (raw[..., 2] > 0.5)
+        normals = np.where(valid[..., None], raw, [0.0, 0.0, 1.0])
+        normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
     upper = np.full((t_len, n_feet), np.inf, dtype=np.float64)
     for f, (s0, s1) in enumerate(slices):
         d_min_f = np.min(d[:, s0:s1], axis=1)
+        if normals is not None:
+            d_min_f *= normals[:, f, 2]
         upper[:, f] = np.where(stance_mask[:, f], float(band_m) - d_min_f, np.inf)
     parts.append(upper)
 
@@ -1015,9 +1029,14 @@ def _support_contact_guard_gaps(
         for f, (s0, s1) in enumerate(slices):
             both = stance_mask[:-1, f] & stance_mask[1:, f]
             if np.any(both):
-                pts_xy = sup_pts[:, s0:s1, :2]
-                step_xy = np.linalg.norm(pts_xy[1:] - pts_xy[:-1], axis=-1).min(axis=1)
-                margin_s = np.where(both, slip_tol_m - step_xy, np.inf)
+                delta = np.diff(sup_pts[:, s0:s1], axis=0)
+                if normals is None:
+                    tangent = delta[..., :2]
+                else:
+                    normal = normals[1:, f, None, :]
+                    tangent = delta - normal * np.sum(delta * normal, axis=-1, keepdims=True)
+                slip = np.linalg.norm(tangent, axis=-1).min(axis=1)
+                margin_s = np.where(both, slip_tol_m - slip, np.inf)
                 s_in[1:, f] = margin_s
                 s_out[:-1, f] = margin_s
         parts.append(s_in)
@@ -1526,6 +1545,9 @@ def _build_scene_solver(
         support_floor_z = (
             float(scene_config.terrain_margin) if has_terrain else float(frax_config.floor_margin)
         )
+        if has_terrain and model.has_collision and model.floor_sphere_idxs and sole_point_joints:
+            # Leave 1.5 mm above the terrain edge-sphere lower bound.
+            support_band_m = max(support_band_m, float(scene_config.sole_edge_radius) + 0.0015)
         support_constraint = SupportContactConstraint(
             robot,
             no_slip_feet_support,
@@ -1533,6 +1555,10 @@ def _build_scene_solver(
             gain=cbf_gain,
             floor_z=support_floor_z,
             terrain=bool(has_terrain),
+            dt=dt,
+            gain_dt_cap=float(frax_config.cbf_gain_dt_cap),
+            steps_per_frame=int(scene_config.substeps),
+            band=support_band_m,
         )
         constraints.append(support_constraint)
         names.append("support_contact")
@@ -1556,8 +1582,11 @@ def _build_scene_solver(
 
         first = jax.tree.map(lambda x: x[0], frames)
         rest = jax.tree.map(lambda x: x[1:], frames)
+        first_ref = ref_of(first)
+        if use_support_contact:
+            first_ref = _initial_contact_ref(first_ref)
         state, init_iters, init_converged = _converge_first_frame(
-            solver, q0, ref_of(first), max_iters, dt, 1e-3 * fps
+            solver, q0, first_ref, max_iters, dt, 1e-3 * fps
         )
 
         def body(state, frame):
@@ -1772,7 +1801,7 @@ class FraxScenePipeline:
             # An explicit legacy scene policy expects matching collision primitives.
             # Keep a robot's own profile authoritative when present.
             fallback = scene_config.profile if scene_config is not None else "emr"
-            frax_config = frax_config_for_preset(robot.preset, default_profile=fallback)
+            frax_config = frax_config_for_preset(robot.preset, default_profile=fallback, scene=True)
             if self._is_r2r and frax_config.hand_retarget_mode != "off":
                 frax_config = frax_config.with_overrides(hand_retarget_mode="off")
         elif self._is_r2r and getattr(frax_config, "hand_retarget_mode", "off") != "off":
@@ -1887,13 +1916,15 @@ class FraxScenePipeline:
         extra_term_names=(),
         extra_key=(),
         model: FraxRobotModel | None = None,
+        frax_config: FraxConfig | None = None,
     ) -> _SceneSolver:
         model = self.frax_model if model is None else model
-        contact_mode = _resolved_contact_mode(self.frax_config)
+        frax_config = self.frax_config if frax_config is None else frax_config
+        contact_mode = _resolved_contact_mode(frax_config)
         ns_key = tuple((tuple(int(x) for x in j), _offset_key(p)) for j, p in no_slip_feet_support)
         key: tuple[Any, ...] = (
             model.cache_key,
-            self.frax_config,
+            frax_config,
             contact_mode,
             self.scene_config,
             round(float(fps), 6),
@@ -1934,7 +1965,7 @@ class FraxScenePipeline:
             ).entries
             solver = _build_scene_solver(
                 model,
-                self.frax_config,
+                frax_config,
                 self.scene_config,
                 fps,
                 point_joints,
@@ -2534,11 +2565,15 @@ class FraxScenePipeline:
             raise ValueError(
                 "contact_mode='support' on flat scenes requires frax_config.floor=True"
             )
+        # Use a per-clip config so a missing scene sole cannot change cached
+        # solvers or disable support for later clips on this pipeline.
+        solve_config = self.frax_config
         if use_support_contact and not foot_idx:
-            raise ValueError(
-                "contact_mode='support' requires resolved foot points and real sole proxies, "
-                "but no foot points were resolved for this robot"
+            solve_config = solve_config.without_sole_proxies(
+                self.robot.preset.name, "no foot points"
             )
+            contact_mode = solve_config.contact_mode
+            use_support_contact = False
         has_stick = bool(anti_slip_mode == "stick" and cfg.foot_sticking and foot_idx)
         has_no_slip = bool(anti_slip_mode == "no_slip" and foot_idx)
         need_stance = bool(
@@ -2585,11 +2620,11 @@ class FraxScenePipeline:
                     ankle_rest_h[idx_f] = max(0.0, z_pt - min(z_sole_pts))
                 else:
                     if use_support_contact:
-                        raise ValueError(
-                            "contact_mode='support' requires real sole proxies for every foot, "
-                            f"but foot body {pt.body_name!r} has no sole proxy geometry "
-                            "(ankle-as-sole fallback is disallowed)"
+                        solve_config = solve_config.without_sole_proxies(
+                            self.robot.preset.name, f"missing sole on {pt.body_name!r}"
                         )
+                        contact_mode = solve_config.contact_mode
+                        use_support_contact = False
                     ankle_rest_h[idx_f] = 0.04
 
         if need_stance and use_support_contact:
@@ -2734,6 +2769,7 @@ class FraxScenePipeline:
             tuple(hand_extra_names),
             hand_extra_key,
             model=model,
+            frax_config=solve_config,
         )
         q0 = self._initial_q(
             points,
@@ -2929,6 +2965,7 @@ class FraxScenePipeline:
                         grid=grid,
                         surface_margin=support_floor_z,
                         band_m=solver.support_band_m,
+                        sole_target_normal=frames.get("sole_target_normal"),
                     )
                 )
             if urdf_vmax is not None and len(jq) >= 2:

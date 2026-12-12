@@ -329,6 +329,20 @@ class WebJobRuntime:
             frax_profile = frax_profile.strip().lower() or None
         else:
             frax_profile = None
+        raw_contact_mode = request.get("frax_contact_mode")
+        if raw_contact_mode is None:
+            frax_contact_mode: str | None = None
+        else:
+            from hhtools.contracts.execution import normalize_frax_contact_mode
+
+            try:
+                frax_contact_mode = normalize_frax_contact_mode(raw_contact_mode)
+            except ValueError:
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": "任务的 frax_contact_mode 字段格式无效，无法生成 CLI 命令。",
+                }
         hand_retarget_mode = request.get("hand_retarget_mode")
         if isinstance(hand_retarget_mode, str):
             hand_retarget_mode = hand_retarget_mode.strip().lower() or None
@@ -362,6 +376,7 @@ class WebJobRuntime:
         if backend == "interaction_mesh" or frax_scene:
             if not frax_scene and (
                 frax_profile is not None
+                or frax_contact_mode is not None
                 or use_refined_object_poses
                 or hand_retarget_mode is not None
                 or window_repair_present
@@ -371,6 +386,20 @@ class WebJobRuntime:
                     "command": None,
                     "reason": "FRAX 配置项仅适用于 FRAX 场景求解器。",
                 }
+            if frax_scene and frax_profile == "legacy" and frax_contact_mode not in (None, "off"):
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": "frax_profile='legacy' 不能启用 frax_contact_mode。",
+                }
+            if frax_scene and frax_contact_mode == "hierarchical":
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": (
+                        "frax_contact_mode='hierarchical' 仅支持平地 FRAX，不支持场景求解器。"
+                    ),
+                }
             args = ["hhtools", "retarget", "interaction-mesh", "run", *source_paths]
             # Always name the scene solver: the CLI default ('auto') picks FRAX
             # whenever it is installed, so omitting '--solver osqp' would run
@@ -378,6 +407,8 @@ class WebJobRuntime:
             args.extend(["--solver", "frax" if frax_scene else "osqp"])
             if frax_scene and frax_profile is not None:
                 args.extend(["--frax-profile", frax_profile])
+            if frax_scene and frax_contact_mode is not None:
+                args.extend(["--frax-contact-mode", frax_contact_mode])
             if frax_scene and hand_retarget_mode is not None:
                 args.extend(["--hand-retarget-mode", hand_retarget_mode])
             if frax_scene and use_refined_object_poses:
@@ -401,6 +432,7 @@ class WebJobRuntime:
         elif backend in ("newton", "frax"):
             if backend != "frax" and (
                 frax_profile is not None
+                or frax_contact_mode is not None
                 or use_refined_object_poses
                 or hand_retarget_mode is not None
                 or window_repair_present
@@ -410,12 +442,24 @@ class WebJobRuntime:
                     "command": None,
                     "reason": "FRAX 配置项仅适用于 FRAX 后端。",
                 }
+            if (
+                backend == "frax"
+                and frax_profile == "legacy"
+                and frax_contact_mode not in (None, "off")
+            ):
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": "frax_profile='legacy' 不能启用 frax_contact_mode。",
+                }
             args = ["hhtools", "retarget", "run", *source_paths]
             # Always name the backend: the CLI default depends on what is
             # installed, so the command must not rely on it to reproduce the job.
             args.extend(["--robot", robot, "--output", output, "--backend", backend])
             if backend == "frax" and frax_profile is not None:
                 args.extend(["--frax-profile", frax_profile])
+            if backend == "frax" and frax_contact_mode is not None:
+                args.extend(["--frax-contact-mode", frax_contact_mode])
             if backend == "frax" and hand_retarget_mode is not None:
                 args.extend(["--hand-retarget-mode", hand_retarget_mode])
             if backend == "frax" and window_repair:

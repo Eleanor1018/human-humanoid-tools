@@ -690,7 +690,7 @@ class R2RPreflightService:
                 backend_id=backend.backend_id,
             )
             if backend.backend_id == "frax":
-                _resolve_frax_contact(parameters, target, scene=False)
+                _resolve_frax_contact(parameters, target, scene=False, checks=checks)
             checks.append(
                 _check(
                     "PARAMETERS_VALID",

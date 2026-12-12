@@ -382,6 +382,25 @@ def _r2r_retarget_progress_cb(
         )
 
 
+def _validate_r2r_frax_contact_mode(
+    frax_contact_mode: object,
+    *,
+    backend: str,
+    frax_profile: str | None,
+) -> str | None:
+    """Validate and canonicalize optional ``frax_contact_mode`` for R2R workers."""
+    from hhtools.contracts.execution import normalize_frax_contact_mode
+
+    norm_contact_mode = normalize_frax_contact_mode(frax_contact_mode)
+    if norm_contact_mode is not None and backend != "frax":
+        raise ValueError(
+            f"frax_contact_mode={norm_contact_mode!r} requires backend='frax', got {backend!r}"
+        )
+    if frax_profile == "legacy" and norm_contact_mode not in (None, "off"):
+        raise ValueError("frax_contact_mode cannot be enabled when frax_profile is legacy")
+    return norm_contact_mode
+
+
 def _r2r_retarget_from_path(
     source_model,
     target_model,
@@ -396,11 +415,19 @@ def _r2r_retarget_from_path(
     source_fps: float | None = None,
     job: Job | None = None,
     frax_profile: str | None = None,
+    frax_contact_mode: str | None = None,
     window_repair: bool = False,
 ):
+    from hhtools.application.retarget import _normalize_frax_profile
     from hhtools.retarget import robot_to_robot as r2r
 
     backend = (backend or default_ik_backend()).strip().lower()
+    norm_frax_profile = _normalize_frax_profile(frax_profile)
+    norm_contact_mode = _validate_r2r_frax_contact_mode(
+        frax_contact_mode,
+        backend=backend,
+        frax_profile=norm_frax_profile,
+    )
     traj = r2r.load_source_trajectory(
         traj_path,
         source_model=source_model,
@@ -426,6 +453,9 @@ def _r2r_retarget_from_path(
     def _cb(done: int, total: int) -> None:
         _r2r_retarget_progress_cb(job, backend, done=done, total=total)
 
+    contact_kwargs: dict[str, str] = {}
+    if norm_contact_mode is not None:
+        contact_kwargs["frax_contact_mode"] = norm_contact_mode
     ret = r2r.retarget_robot_to_robot(
         source_model,
         target_model,
@@ -434,8 +464,9 @@ def _r2r_retarget_from_path(
         backend=backend,
         ik_iterations=ik_iters,
         progress_callback=_cb if job is not None else None,
-        frax_profile=frax_profile,
+        frax_profile=norm_frax_profile,
         window_repair=window_repair,
+        **contact_kwargs,
     )
     return ret, motion
 
@@ -486,6 +517,11 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
             raise ValueError(
                 f"frax_profile={frax_profile!r} requires backend='frax', got {backend!r}"
             )
+        frax_contact_mode = _validate_r2r_frax_contact_mode(
+            body.get("frax_contact_mode"),
+            backend=backend,
+            frax_profile=frax_profile,
+        )
         if use_refined_object_poses and backend != "frax":
             raise ValueError(f"use_refined_object_poses requires backend='frax', got {backend!r}")
         if window_repair_present and backend != "frax":
@@ -507,6 +543,10 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
         }
         if frax_profile is not None:
             r2r_batch_req["frax_profile"] = frax_profile
+        if frax_contact_mode is not None:
+            r2r_batch_req["frax_contact_mode"] = frax_contact_mode
+        else:
+            r2r_batch_req.pop("frax_contact_mode", None)
         if use_refined_object_poses:
             r2r_batch_req["use_refined_object_poses"] = True
         if window_repair:
@@ -556,6 +596,10 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
         batch_t0 = time.monotonic()
         _set_batch_job_progress(job, f"R2R 批量开始 · 0/{total}", 0.0, batch_t0)
 
+        contact_kwargs: dict[str, str] = {}
+        if frax_contact_mode is not None:
+            contact_kwargs["frax_contact_mode"] = frax_contact_mode
+
         for i, entry in enumerate(entries):
             stem = entry.get("stem") or Path(entry.get("source_path", "clip")).stem
             _set_batch_job_progress(
@@ -581,6 +625,7 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
                     job=job,
                     frax_profile=frax_profile,
                     window_repair=window_repair,
+                    **contact_kwargs,
                 )
             except Exception as err:  # noqa: BLE001
                 errors.append(f"{stem}: {err}")

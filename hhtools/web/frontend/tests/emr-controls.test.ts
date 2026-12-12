@@ -47,12 +47,14 @@ test("H2R retarget forwards frax_profile and use_refined_object_poses only for F
       reference: "smpl",
       backend: "frax",
       frax_profile: "emr",
+      frax_contact_mode: "off",
       use_refined_object_poses: true,
       window_repair: true,
     },
     { fetcher },
   );
   assert.equal(bodies[0]?.frax_profile, "emr");
+  assert.equal(bodies[0]?.frax_contact_mode, "off");
   assert.equal(bodies[0]?.use_refined_object_poses, true);
   assert.equal(bodies[0]?.window_repair, true);
 
@@ -63,12 +65,14 @@ test("H2R retarget forwards frax_profile and use_refined_object_poses only for F
       reference: "smpl",
       backend: "newton",
       frax_profile: "emr",
+      frax_contact_mode: "off",
       use_refined_object_poses: true,
       window_repair: true,
     },
     { fetcher },
   );
   assert.equal("frax_profile" in (bodies[1] ?? {}), false);
+  assert.equal("frax_contact_mode" in (bodies[1] ?? {}), false);
   assert.equal("use_refined_object_poses" in (bodies[1] ?? {}), false);
   assert.equal("window_repair" in (bodies[1] ?? {}), false);
 });
@@ -102,12 +106,14 @@ test("R2R retarget forwards frax_profile only when backend is FRAX", async () =>
       sourceToken: "s1",
       backend: "frax",
       fraxProfile: "emr",
+      fraxContactMode: "off",
       useRefinedObjectPoses: true,
       windowRepair: true,
     },
     { fetcher, pollIntervalMs: 0 },
   );
   assert.equal(bodies[0]?.frax_profile, "emr");
+  assert.equal(bodies[0]?.frax_contact_mode, "off");
   assert.equal(bodies[0]?.use_refined_object_poses, true);
   assert.equal(bodies[0]?.window_repair, true);
 
@@ -118,12 +124,14 @@ test("R2R retarget forwards frax_profile only when backend is FRAX", async () =>
       sourceToken: "s1",
       backend: "newton",
       fraxProfile: "emr",
+      fraxContactMode: "off",
       useRefinedObjectPoses: true,
       windowRepair: true,
     },
     { fetcher, pollIntervalMs: 0 },
   );
   assert.equal("frax_profile" in (bodies[1] ?? {}), false);
+  assert.equal("frax_contact_mode" in (bodies[1] ?? {}), false);
   assert.equal("use_refined_object_poses" in (bodies[1] ?? {}), false);
   assert.equal("window_repair" in (bodies[1] ?? {}), false);
 });
@@ -161,12 +169,14 @@ test("Batch APIs serialize frax_profile and use_refined_object_poses", async () 
       csv_header: true,
       foot_clamp_anti_penetration: false,
       frax_profile: "emr",
+      frax_contact_mode: "off",
       use_refined_object_poses: true,
       window_repair: true,
     },
     { fetcher: makeFetcher("batch"), pollIntervalMs: 0 },
   );
   assert.equal(bodies[0]?.frax_profile, "emr");
+  assert.equal(bodies[0]?.frax_contact_mode, "off");
   assert.equal(bodies[0]?.use_refined_object_poses, true);
   assert.equal(bodies[0]?.window_repair, true);
 
@@ -180,12 +190,14 @@ test("Batch APIs serialize frax_profile and use_refined_object_poses", async () 
       format: "csv",
       csv_header: true,
       frax_profile: "emr",
+      frax_contact_mode: "off",
       use_refined_object_poses: true,
       window_repair: true,
     },
     { fetcher: makeFetcher("r2r_batch"), pollIntervalMs: 0 },
   );
   assert.equal(bodies[1]?.frax_profile, "emr");
+  assert.equal(bodies[1]?.frax_contact_mode, "off");
   assert.equal(bodies[1]?.use_refined_object_poses, true);
   assert.equal(bodies[1]?.window_repair, true);
 
@@ -201,12 +213,14 @@ test("Batch APIs serialize frax_profile and use_refined_object_poses", async () 
       csv_header: true,
       foot_clamp_anti_penetration: false,
       frax_profile: "emr",
+      frax_contact_mode: "off",
       use_refined_object_poses: true,
       window_repair: true,
     },
     { fetcher: makeFetcher("batch"), pollIntervalMs: 0 },
   );
   assert.equal("frax_profile" in (bodies[2] ?? {}), false);
+  assert.equal("frax_contact_mode" in (bodies[2] ?? {}), false);
   assert.equal("use_refined_object_poses" in (bodies[2] ?? {}), false);
   assert.equal("window_repair" in (bodies[2] ?? {}), false);
 
@@ -220,12 +234,14 @@ test("Batch APIs serialize frax_profile and use_refined_object_poses", async () 
       format: "csv",
       csv_header: true,
       frax_profile: "emr",
+      frax_contact_mode: "off",
       use_refined_object_poses: true,
       window_repair: true,
     },
     { fetcher: makeFetcher("r2r_batch"), pollIntervalMs: 0 },
   );
   assert.equal("frax_profile" in (bodies[3] ?? {}), false);
+  assert.equal("frax_contact_mode" in (bodies[3] ?? {}), false);
   assert.equal("use_refined_object_poses" in (bodies[3] ?? {}), false);
   assert.equal("window_repair" in (bodies[3] ?? {}), false);
 
@@ -244,6 +260,7 @@ test("Batch APIs serialize frax_profile and use_refined_object_poses", async () 
     { fetcher: makeFetcher("batch"), pollIntervalMs: 0 },
   );
   assert.equal("frax_profile" in (bodies[4] ?? {}), false);
+  assert.equal("frax_contact_mode" in (bodies[4] ?? {}), false);
 });
 
 test("Export validation and URL builder carry optional useRefinedObjectPoses", () => {

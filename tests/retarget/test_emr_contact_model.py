@@ -97,6 +97,7 @@ def _make_dummy_pipeline(
     pipe._max_leg_reach = max_leg_reach
     pipe._hip_leg_reach = hip_leg_reach
     pipe._ankle_target_to_sole_z_by_side = (None, None)
+    pipe._sole_radius_by_side = (0.16, 0.16)
     pipe._foot_ground_deficit_m = 0.0
     pipe._endpoint_entries = ()
     pipe.robot = SimpleNamespace(
@@ -512,6 +513,15 @@ def test_pipeline_clip_job_decouples_plant_w_from_reach_and_preserves_off_path()
         assert np.array_equal(job.frames["contact_w"], job_off.frames["contact_w"])
         assert np.allclose(job.frames["contact_w"][:, 0], 0.0)
         assert np.allclose(job.frames["contact_w"][:, 1], 1.0)
+
+        # With the same horizontal anchor, only truly excessive height releases
+        # both contact directions. Neither the other foot nor the input is changed.
+        high_targets = ik_targets.copy()
+        high_targets[:, 1, 2] = 1.10
+        high = pipe._clip_job(motion, replace(prepared, ik_targets=high_targets), "bvh")
+        for key in ("plant_w", "support_tangent_w"):
+            np.testing.assert_allclose(high.frames[key][:, 0], 0.0)
+            np.testing.assert_allclose(high.frames[key][:, 1], 1.0)
 
     # R2R / ankle-only fallback codes stance as SUPPORT_UNKNOWN and pads edges.
     pipe_r2r = _make_dummy_pipeline(

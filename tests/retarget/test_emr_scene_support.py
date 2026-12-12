@@ -58,6 +58,9 @@ class _FakeSupportContactConstraint(InequalityConstraint):
         terrain: bool = False,
         penalty: float = DEFAULT_PENALTY,
         band: float = 0.002,
+        dt: float | None = None,
+        gain_dt_cap: float = 0.8,
+        steps_per_frame: int = 1,
     ) -> None:
         self.robot = robot
         self.feet_support = tuple(
@@ -86,6 +89,9 @@ class _FakeSupportContactConstraint(InequalityConstraint):
         self.terrain = bool(terrain)
         self.penalty = float(penalty)
         self.band = float(band)
+        self.dt = dt
+        self.gain_dt_cap = gain_dt_cap
+        self.steps_per_frame = steps_per_frame
         self.num_rows = int(len(self.joint_idx) + self.n_feet)
         self.traced_refs: list[dict[str, tuple[int, ...]]] = []
         _FAKE_SUPPORT_RECORDS.append(
@@ -340,6 +346,13 @@ def test_support_mode_rejects_missing_sole_proxies_and_no_feet(
     monkeypatch.setattr(sp, "foot_sole_edge_points", lambda *a, **kw: [])
     with pytest.raises(ValueError, match="real sole proxies"):
         pipe.run(motion)
+
+    implicit = _pipeline(
+        toy, motion, calibration, frax=base_cfg, foot_anti_slip_mode="no_slip"
+    )
+    fallback = implicit.run(motion)
+    assert fallback.meta["frax"]["contact_mode"] == "off"
+    assert implicit.frax_config.contact_mode == "support"  # scoped to the clip
 
     # Missing sole proxies for one foot must also fail.
     monkeypatch.undo()
@@ -706,3 +719,21 @@ def test_scene_without_stance_has_no_clearance_percentile(
     stats = pipe.run(motion).meta["frax"]["support_contact"]
     assert stats["any_stance_frames"] == 0
     assert stats["final_stance_p95_clearance_m"] is None
+
+
+def test_slope_guard_measures_normal_gap_and_tangent_motion():
+    from types import SimpleNamespace
+
+    grid = SimpleNamespace(column_height_at=lambda xy: 0.75 * xy[..., 0])
+    normal = np.array([-0.6, 0.0, 0.8])
+    pts = np.zeros((3, 1, 3))
+    pts[:, 0, 2] = [0.0024, 0.0026, 0.0024]
+    normals = np.tile(normal, (3, 1, 1))
+    normals[2] = np.nan
+    gaps = _support_contact_guard_gaps(
+        pts, ((0, 1),), np.ones((3, 1), dtype=bool), 30.0,
+        grid=grid, surface_margin=0.0, band_m=0.002, sole_target_normal=normals,
+    )
+    np.testing.assert_allclose(gaps[:, 0], pts[:, 0, 2])
+    np.testing.assert_allclose(gaps[:, 1], [0.00008, -0.00008, -0.0004])
+    assert gaps[1, 2] == pytest.approx(sp._SUPPORT_SLIP_TOL_MPS / 30 - 0.00012)

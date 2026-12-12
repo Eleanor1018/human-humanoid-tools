@@ -90,8 +90,11 @@ reproducible baseline with the new constraints explicitly disabled, use this par
 | `emr` | `support` (default), `off`, `hierarchical` | `support` (default), `off` |
 | `legacy` | `off` | `off` |
 
-Sole support needs stance detection and the point floor model. Disabling a prerequisite
-turns off inherited support. Explicit incompatible requests fail validation. Omit these
+Sole support needs stance detection, the point floor model and mapped foot geometry.
+Disabling a prerequisite turns off inherited support. If preflight detects missing sole
+geometry, it returns a `ROBOT_SOLE_PROXY_MISSING` warning and freezes the inherited
+mode as `off`. An explicit request for unavailable support returns `INVALID_PARAMETER`.
+Runtime checks still verify the generated proxies. Omit these
 parameters on non-FRAX backends. For each ready plan, read `plan.parameters.frax_profile`
 and `plan.parameters.frax_contact_mode` before submitting the plan ID. A change in the
 resolved contact mode changes the plan ID. For batches inspect the individual child plans.
@@ -102,6 +105,8 @@ when the solver reports them. Geometric proximity alone does not establish load 
 For local H2R, `hhtools tui` interactively selects input, robot, calibration, output,
 motion type, contact mode and window repair. Review the command before confirming.
 A non-interactive preview needs no service and writes no trajectory.
+For directory exports, `overwrite_targets` lists known collisions. Check
+`ambiguous_overwrite` and `warnings` for unresolved names before execution.
 
 ```bash
 hhtools tui --input clip.bvh --robot g1_29dof --output result.npz \

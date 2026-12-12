@@ -403,8 +403,30 @@ def test_preflight_defaults_plain_motion_to_frax(tmp_path: Path) -> None:
     assert "ik_iterations" not in response.plan.parameters
 
 
-def test_frax_plan_hash_includes_resolved_contact_behavior(tmp_path: Path) -> None:
+def test_frax_missing_sole_geometry_is_resolved_before_freezing(tmp_path: Path) -> None:
     service, motion_id, robot_id, _ = _setup(tmp_path)
+    ready = service.preflight_retarget(_request(motion_id, robot_id, backend="frax"))
+    assert ready.status is PreflightStatus.READY
+    assert ready.plan.parameters["frax_contact_mode"] == "off"
+    assert any(check.code == "ROBOT_SOLE_PROXY_MISSING" for check in ready.checks)
+    for mode in ("support", "hierarchical"):
+        rejected = service.preflight_retarget(
+            _request(motion_id, robot_id, backend="frax", parameters={"frax_contact_mode": mode})
+        )
+        assert rejected.status is PreflightStatus.REJECTED
+        assert rejected.error.code == "INVALID_PARAMETER"
+        assert rejected.error.details["allowed"] == ["off"]
+
+
+def test_frax_plan_hash_includes_resolved_contact_behavior(tmp_path: Path) -> None:
+    robot = _DEFAULT_ROBOT_URDF.replace(
+        '<link name="torso"/>',
+        '<link name="torso"><collision><geometry>'
+        '<sphere radius="0.03"/></geometry></collision></link>',
+    )
+    service, motion_id, robot_id, _ = _setup(
+        tmp_path, robot_urdf=robot, robot_ik_map="  hips: base\n  left_ankle: torso\n"
+    )
 
     def build(**options):
         response = service.preflight_retarget(

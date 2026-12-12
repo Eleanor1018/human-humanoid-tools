@@ -21,6 +21,8 @@ from hhtools.robot.registry import list_presets_in_root_readonly
 _MINIMAL_URDF = """<?xml version="1.0"?>
 <robot name="{name}">
   <link name="pelvis"/>
+  <link name="foot"><collision><geometry><sphere radius="0.03"/></geometry></collision></link>
+  <joint name="ankle" type="fixed"><parent link="pelvis"/><child link="foot"/></joint>
 </robot>
 """
 
@@ -123,6 +125,52 @@ class TuiTestEnv:
     out_dir: Path
 
 
+def _fail_unpickle() -> None:
+    raise AssertionError("pickle must never be executed during TUI inspection")
+
+
+class _PickleGuard:
+    def __reduce__(self) -> tuple[Any, tuple[()]]:
+        return (_fail_unpickle, ())
+
+
+def _write_unified_npz(
+    path: Path,
+    *,
+    name: Any = None,
+    objects: tuple[Any, list[str] | None] | None = None,
+    **extra: Any,
+) -> None:
+    raw_name = path.stem if name is None else name
+    name_arr = name if isinstance(name, np.ndarray) else np.array(raw_name)
+    payload: dict[str, Any] = {
+        "schema_version": np.array("1"),
+        "name": name_arr,
+        "framerate": np.array(30.0, dtype=np.float64),
+        "up_axis": np.array("Z"),
+        "bone_names": np.array(["Hips"], dtype="U32"),
+        "parent_indices": np.array([-1], dtype=np.int32),
+        "positions": np.zeros((2, 1, 3), dtype=np.float32),
+        "quaternions": np.array([[[0.0, 0.0, 0.0, 1.0]]] * 2, dtype=np.float32),
+    }
+    if objects is not None:
+        raw_names, obj_meshes = objects
+        names_arr = (
+            raw_names if isinstance(raw_names, np.ndarray) else np.array(raw_names, dtype="U64")
+        )
+        n = int(names_arr.shape[0])
+        payload.update(
+            objects_names=names_arr,
+            objects_positions=np.zeros((2, n, 3), dtype=np.float32),
+            objects_quaternions=np.zeros((2, n, 4), dtype=np.float32),
+            objects_extents=np.ones((n, 3), dtype=np.float32),
+        )
+        if obj_meshes is not None:
+            payload["objects_mesh_paths"] = np.array(obj_meshes, dtype="U128")
+    payload.update(extra)
+    np.savez(path, **payload)
+
+
 def _write_calibration(robot_dir: Path, robot_name: str, reference: str) -> None:
     content = (
         f"robot: {robot_name}\n"
@@ -145,7 +193,8 @@ def tui_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TuiTestEnv:
     g1_dir.mkdir(parents=True)
     (g1_dir / "demo_g1.urdf").write_text(_MINIMAL_URDF.format(name="demo_g1"), encoding="utf-8")
     (g1_dir / "robot.yaml").write_text(
-        "name: demo_g1\ndisplay_name: Demo G1\nurdf: demo_g1.urdf\n",
+        "name: demo_g1\ndisplay_name: Demo G1\nurdf: demo_g1.urdf\n"
+        "ik_map:\n  left_ankle: foot\n",
         encoding="utf-8",
     )
     for ref in ("lafan_bvh", "xsens_mocap", "smpl"):
@@ -155,7 +204,8 @@ def tui_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TuiTestEnv:
     rp1_dir.mkdir(parents=True)
     (rp1_dir / "demo_rp1.urdf").write_text(_MINIMAL_URDF.format(name="demo_rp1"), encoding="utf-8")
     (rp1_dir / "robot.yaml").write_text(
-        "name: demo_rp1\ndisplay_name: Demo RP1\nurdf: demo_rp1.urdf\n",
+        "name: demo_rp1\ndisplay_name: Demo RP1\nurdf: demo_rp1.urdf\n"
+        "ik_map:\n  left_ankle: foot\n",
         encoding="utf-8",
     )
     _write_calibration(rp1_dir, "demo_rp1", "lafan_bvh")
@@ -183,18 +233,14 @@ def tui_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TuiTestEnv:
     xsens_clip.write_text(_XSENS_BVH_HEADER, encoding="utf-8")
 
     plain_npz = motions_dir / "flat_clip.npz"
-    np.savez(plain_npz, positions=np.zeros((2, 1, 3), dtype=np.float32))
+    _write_unified_npz(plain_npz)
 
     object_scene_npz = motions_dir / "carry_box.npz"
-    np.savez(
-        object_scene_npz,
-        positions=np.zeros((2, 1, 3), dtype=np.float32),
-        objects_names=np.array(["box"]),
-    )
+    _write_unified_npz(object_scene_npz, objects=(["box"], None))
 
     terrain_scene_npz = motions_dir / "stairs.npz"
-    np.savez(terrain_scene_npz, positions=np.zeros((2, 1, 3), dtype=np.float32))
     (motions_dir / "stairs_terrain.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    _write_unified_npz(terrain_scene_npz, objects=(["terrain"], ["stairs_terrain.obj"]))
 
     batch_dir = motions_dir / "batch"
     batch_dir.mkdir(parents=True)
@@ -992,3 +1038,141 @@ def test_robot_preset_overrides_tui_defaults(tui_env: TuiTestEnv) -> None:
         dry_run=True,
     )
     assert (spec.frax_profile, spec.frax_contact_mode) == ("legacy", "off")
+
+
+def test_directory_overwrites_are_exact_and_honor_embedded_npz_name(tui_env: TuiTestEnv) -> None:
+    (tui_env.out_dir / "unrelated.csv").write_text("keep", encoding="utf-8")
+    spec = tui.build_launch_spec(
+        input_path=tui_env.batch_dir, robot="demo_g1", output_path=tui_env.out_dir, dry_run=True
+    )
+    assert (spec.output_kind, spec.will_overwrite, spec.ambiguous_overwrite) == (
+        "directory",
+        False,
+        False,
+    )
+    assert spec.overwrite_targets == [] and not any("overwrite" in w.lower() for w in spec.warnings)
+
+    matching = tui_env.out_dir / "clip_a.csv"
+    matching.write_text("old", encoding="utf-8")
+    spec_match = tui.build_launch_spec(
+        input_path=tui_env.batch_dir, robot="demo_g1", output_path=tui_env.out_dir, dry_run=True
+    )
+    assert (spec_match.will_overwrite, spec_match.ambiguous_overwrite) == (True, False)
+    assert spec_match.overwrite_targets == [os.path.abspath(str(matching))]
+
+    named_npz = tui_env.root / "motions" / "raw_clip.npz"
+    _write_unified_npz(named_npz, name="custom_dance")
+    (tui_env.out_dir / "raw_clip.csv").write_text("stem-only", encoding="utf-8")
+    embedded_hit = tui_env.out_dir / "custom_dance.csv"
+    embedded_hit.write_text("embedded", encoding="utf-8")
+    spec_named = tui.build_launch_spec(
+        input_path=named_npz, robot="demo_g1", output_path=tui_env.out_dir, dry_run=True
+    )
+    assert (spec_named.will_overwrite, spec_named.ambiguous_overwrite) == (True, False)
+    assert spec_named.overwrite_targets == [os.path.abspath(str(embedded_hit))]
+
+
+def test_ambiguous_directory_collisions_require_confirmation(
+    tui_env: TuiTestEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dup_dir = tui_env.root / "motions" / "dup_batch"
+    dup_dir.mkdir(parents=True)
+    (dup_dir / "clip.bvh").write_text(_LAFAN_BVH_HEADER, encoding="utf-8")
+    _write_unified_npz(dup_dir / "clip.npz", name="clip")
+    (tui_env.out_dir / "unrelated.csv").write_text("keep", encoding="utf-8")
+    (tui_env.out_dir / "clip_2.csv").write_text("dup-candidate", encoding="utf-8")
+
+    spec_dup = tui.build_launch_spec(
+        input_path=dup_dir, robot="demo_g1", output_path=tui_env.out_dir, dry_run=True
+    )
+    assert (spec_dup.will_overwrite, spec_dup.ambiguous_overwrite) == (False, True)
+    assert spec_dup.overwrite_targets == []
+    assert any("Ambiguous directory collision" in w for w in spec_dup.warnings)
+
+    disamb = tui_env.out_dir / "clip_dup_batch.csv"
+    disamb.write_text("existing-disamb", encoding="utf-8")
+    spec_exact = tui.build_launch_spec(
+        input_path=dup_dir, robot="demo_g1", output_path=tui_env.out_dir, dry_run=True
+    )
+    assert spec_exact.will_overwrite is True
+    assert spec_exact.overwrite_targets == [os.path.abspath(str(disamb))]
+    disamb.unlink()
+
+    bad_zip = tui_env.root / "motions" / "bad_zip.npz"
+    bad_zip.write_bytes(b"PK\x03\x04corrupt-not-a-valid-zip")
+    spec_bad = tui.build_launch_spec(
+        input_path=bad_zip, robot="demo_g1", output_path=tui_env.out_dir, dry_run=True
+    )
+    assert (spec_bad.detected_scene, spec_bad.will_overwrite, spec_bad.ambiguous_overwrite) == (
+        False,
+        False,
+        True,
+    )
+    assert spec_bad.overwrite_targets == []
+
+    pickled_npz = tui_env.root / "motions" / "pickled_name.npz"
+    _write_unified_npz(pickled_npz, name=np.array([_PickleGuard()], dtype=object))
+    spec_pickled = tui.build_launch_spec(
+        input_path=pickled_npz, robot="demo_g1", output_path=tui_env.out_dir, dry_run=True
+    )
+    assert (spec_pickled.will_overwrite, spec_pickled.ambiguous_overwrite) == (False, True)
+    assert spec_pickled.overwrite_targets == []
+
+    monkeypatch.setattr(tui, "_can_prompt_interactively", lambda: True)
+    runner = CliRunner()
+    for target in (dup_dir, pickled_npz):
+        calls = _patch_subprocess(monkeypatch, returncode=0)
+        base = [str(target), "", "", str(tui_env.out_dir), "", "", "", "run"]
+        declined = runner.invoke(tui.app, [], input="\n".join([*base, ""]) + "\n")
+        assert declined.exit_code == 1 and "Overwrite declined" in declined.output and not calls
+        confirmed = runner.invoke(tui.app, [], input="\n".join([*base, "y"]) + "\n")
+        assert confirmed.exit_code == 0 and len(calls) == 1
+
+
+def test_npz_scene_detection_matches_real_loaders_without_false_positives(
+    tui_env: TuiTestEnv,
+) -> None:
+    flat_dir = tui_env.root / "motions" / "flat_checks"
+    flat_dir.mkdir(parents=True)
+    (flat_dir / "terrain.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    (flat_dir / "terrain.pkl").write_bytes(b"not-a-pickle")
+    (flat_dir / "plain_terrain.obj").write_text("v 0 0 0\n", encoding="utf-8")
+
+    plain = flat_dir / "plain.npz"
+    _write_unified_npz(plain)
+    assert tui._detect_file_has_scene(plain) is False
+
+    unsupported = flat_dir / "unsupported_terrain_keys.npz"
+    _write_unified_npz(
+        unsupported,
+        terrain_heights=np.zeros((2, 2), dtype=np.float32),
+        terrain_min_point=np.zeros(2, dtype=np.float32),
+        terrain_dx=np.array(0.05, dtype=np.float64),
+    )
+    assert tui._detect_file_has_scene(unsupported) is False
+
+    partial_obj = flat_dir / "partial_obj.npz"
+    _write_unified_npz(partial_obj, objects_names=np.array(["box"]))
+    empty_obj = flat_dir / "empty_obj.npz"
+    _write_unified_npz(empty_obj, objects=(np.array([], dtype="U1"), None))
+    missing_mesh = flat_dir / "missing_terrain_mesh.npz"
+    _write_unified_npz(missing_mesh, objects=(["terrain"], ["does_not_exist_terrain.obj"]))
+    pickled_obj = flat_dir / "pickled_obj.npz"
+    _write_unified_npz(pickled_obj, objects=(np.array([_PickleGuard()], dtype=object), None))
+    corrupt_zip = flat_dir / "corrupt_member.npz"
+    _write_unified_npz(corrupt_zip)
+    raw = bytearray(corrupt_zip.read_bytes())
+    raw[0:16] = b"\xff" * 16
+    corrupt_zip.write_bytes(bytes(raw))
+    for path in (partial_obj, empty_obj, missing_mesh, pickled_obj, corrupt_zip):
+        assert tui._detect_file_has_scene(path) is False
+
+    stem_sidecar = flat_dir / "with_stem_pkl.npz"
+    _write_unified_npz(stem_sidecar)
+    (flat_dir / "with_stem_pkl.pkl").write_bytes(b"not-a-pickle")
+    named_sidecar = flat_dir / "alias_clip.npz"
+    _write_unified_npz(named_sidecar, name="parkour_real")
+    (flat_dir / "parkour_real.pkl").write_bytes(b"not-a-pickle")
+    assert tui._detect_file_has_scene(stem_sidecar) is True
+    assert tui._detect_file_has_scene(named_sidecar) is True

@@ -548,10 +548,12 @@ def test_smooth_bounded_transitions_and_dt_consistency(toy_model):
 
     assert all(a > b for a, b in zip(eff_norm_bounds[:-1], eff_norm_bounds[1:], strict=True))
     assert all(a > b for a, b in zip(eff_tan_bounds[:-1], eff_tan_bounds[1:], strict=True))
+    assert eff_norm_bounds[0] == pytest.approx(0.2 * 24.0 * (0.002 - 0.020), abs=1e-6)
+    assert eff_tan_bounds[0] == pytest.approx(0.01 + 0.8 * 0.25)
     assert eff_norm_bounds[-1] == pytest.approx(24.0 * (0.002 - 0.020), abs=1e-6)
     assert eff_tan_bounds[-1] == pytest.approx(0.01, abs=1e-12)
 
-    # Large hover (15 cm): downward approach velocity is strictly bounded by max_approach_speed.
+    # Large hover (15 cm): requested downward approach is bounded by max_approach_speed.
     q_high = _grounded_q(toy_model)
     q_high[2] += 0.15
     ref_full = {
@@ -561,6 +563,15 @@ def test_smooth_bounded_transitions_and_dt_consistency(toy_model):
     }
     _, h_high = con.rows(jnp.asarray(q_high, dtype=jnp.float64), ref_full)
     assert float(h_high[con.normal_slice][0]) == pytest.approx(-0.6, abs=1e-12)
+
+    # A weak stance may lift off near the surface but still requests descent
+    # from a visible gap. Its effective bound stays finite as confidence fades.
+    for w in (0.2, 0.04, 1e-5):
+        weak = {**ref_full, "plant_w": jnp.full(2, w)}
+        _, h_far = con.rows(jnp.asarray(q_high), weak)
+        _, h_near = con.rows(jnp.asarray(_grounded_q(toy_model)), weak)
+        assert float(h_far[-1]) / w == pytest.approx(-0.60 * w)
+        assert 0.15 < float(h_near[-1]) / w <= con.release_speed
 
     # dt consistency: 30/60/120 Hz share identical physical gain (24 s^-1); 15 Hz caps at 0.8/dt=12.
     q_15mm = _grounded_q(toy_model)
@@ -798,3 +809,33 @@ def test_terrain_contact_uses_tread_top_and_local_basis(toy_model):
     g, h = jax.jit(con.rows_with_fk)(outside, jv, jw, ref)
     assert np.isfinite(h).all() and np.all(h >= 0.0)
     assert np.allclose(g, 0.0)
+
+
+def test_substep_speed_budget_and_initial_contact(toy_model):
+    from hhtools.retarget.frax_backend.solvers import _initial_contact_ref
+
+    q = _grounded_q(toy_model)
+    q[2] += 0.15
+    ref = {
+        "support_mode": jnp.array([SUPPORT_MODE_FLAT, SUPPORT_MODE_SWING]),
+        "plant_w": jnp.ones(2),
+        "contact_w": jnp.ones(2),
+        "support_tangent_w": jnp.ones(2),
+    }
+    for k in (1, 2, 4):
+        con = SupportContactConstraint(
+            toy_model.robot, _feet_support(toy_model), steps_per_frame=k,
+            contact_key="support_tangent_w", gain=24.0,
+        )
+        _, h = con.rows(jnp.asarray(q), ref)
+        assert float(h[0]) * k == pytest.approx(0.01)
+        assert float(h[-2]) * k == pytest.approx(-0.60)
+        assert float(h[-1]) * k == pytest.approx(0.25)
+        init = _initial_contact_ref(ref)
+        g_init, h_init = con.rows(jnp.asarray(q), init)
+        assert not np.any(g_init[:8])
+        assert np.any(g_init[-2]) and h_init[-2] < 0
+        assert not np.any(init["contact_w"])
+        assert np.all(ref["contact_w"])
+    with pytest.raises(ValueError, match="steps_per_frame"):
+        SupportContactConstraint(toy_model.robot, _feet_support(toy_model), steps_per_frame=0)

@@ -21,6 +21,11 @@ _log = logging.getLogger(__name__)
 
 __all__ = ["ContactMode", "FraxConfig", "HandRetargetMode", "frax_config_for_preset"]
 
+
+class MissingSoleGeometryError(ValueError):
+    """Explicit support contact needs a usable foot proxy."""
+
+
 ContactMode = Literal["off", "support", "hierarchical"]
 FloorMode = Literal["spheres", "points"]
 SelfCollisionMode = Literal["spheres", "links", "capsules"]
@@ -194,6 +199,22 @@ class FraxConfig:
     contact_mode: ContactMode = "off"
     _explicit_fields: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
     _contact_mode_implicit: bool = field(default=False, repr=False, compare=False)
+    _sole_proxy_fallback: bool = field(default=False, repr=False, compare=False)
+
+    def without_sole_proxies(
+        self, robot_name: str, reason: str = "no mapped sole geometry"
+    ) -> FraxConfig:
+        """Resolve unavailable geometry consistently before freezing a plan or solver key."""
+        if self.contact_mode == "off":
+            return self
+        if not self._contact_mode_implicit:
+            raise MissingSoleGeometryError(
+                f"robot {robot_name!r}: contact_mode={self.contact_mode!r} requires real "
+                f"sole proxies ({reason}). Configure mapped foot geometry or select "
+                "contact_mode='off'."
+            )
+        _log.warning("robot %r: no usable sole proxies, disabling implicit support", robot_name)
+        return replace(self.with_overrides(contact_mode="off"), _sole_proxy_fallback=True)
 
     def __new__(cls, *args: Any, **kwargs: Any) -> FraxConfig:
         obj = super().__new__(cls)
@@ -453,7 +474,11 @@ def _positive(value: Any, name: str, *, allow_zero: bool = False) -> float:
 
 
 def frax_config_for_preset(
-    preset: RobotPreset | None, *, default_profile: FraxProfileName = "emr", **overrides: Any
+    preset: RobotPreset | None,
+    *,
+    default_profile: FraxProfileName = "emr",
+    scene: bool = False,
+    **overrides: Any,
 ) -> FraxConfig:
     """Build a :class:`FraxConfig` from ``robot.yaml``'s ``retarget.frax`` block.
 
@@ -695,9 +720,15 @@ def frax_config_for_preset(
         if k != "profile" and (v is not None or k in _NULLABLE_OVERRIDE_KEYS)
     }
     explicit = frozenset(k for k in values if k != "profile") | frozenset(applied_overrides)
-    return FraxConfig(
+    config = FraxConfig(
         profile=resolved_profile,
         _explicit_fields=explicit,
         _contact_mode_implicit="contact_mode" not in explicit,
         **merged,
     )
+    if preset is not None and config.contact_mode != "off":
+        from .sole_capability import has_sole_geometry
+
+        if has_sole_geometry(preset, scene=scene) is False:
+            return config.without_sole_proxies(preset.name)
+    return config

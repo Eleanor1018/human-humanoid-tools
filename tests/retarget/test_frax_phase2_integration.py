@@ -150,6 +150,8 @@ def test_frax_pipeline_phase2_emr_single_batch_and_r2r_policies(
     assert meta["preprocess_policy"]["enable_feet_stabilizer"] is False
     assert meta["postprocess_policy"]["enable_per_frame_foot_height_clamp"] is False
     assert np.isfinite(meta["max_slack"])
+    assert meta["safety_max_slack"] < 0.05
+    assert meta["max_slack"] == max(meta["contact_max_slack"], meta["safety_max_slack"])
     if contact_mode == "off":
         # Preserve the Phase 2 bound for the original set of inequalities.
         assert "support_contact" not in meta["constraints"]
@@ -159,7 +161,7 @@ def test_frax_pipeline_phase2_emr_single_batch_and_r2r_policies(
         assert meta["contact_mode"] == "support"
         assert "support_contact" in meta["constraints"]
         assert meta["qp_converged_ratio"] == 1.0
-        assert meta["max_slack"] < 0.13  # 0.12436 on this synthetic walk
+        assert meta["contact_max_slack"] < 0.13
 
     assert "mean_active_rows" in meta and meta["mean_active_rows"] >= 0.0
     # Astra P2-provenance: complete config & pre-solve datum provenance recorded.
@@ -976,3 +978,32 @@ def test_phase2_emr_h2r_stamps_sole_grounded_and_avoids_export_double_shift(
     assert shift_p == pytest.approx(0.0, abs=1e-9)
     assert applied_p is False
     assert emr_pipe._last_proxy_sole_grounded is False
+
+
+@pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
+def test_emr_without_sole_proxies_resolves_before_running(tmp_path: Path) -> None:
+    import xml.etree.ElementTree as ET
+
+    from hhtools.retarget.frax_backend import FraxPipeline, frax_config_for_preset
+    from tests.retarget.frax_toy_robot import toy_humanoid_urdf, write_toy_robot
+
+    root = ET.fromstring(toy_humanoid_urdf())
+    for side in ("left", "right"):
+        link = root.find(f"./link[@name='{side}_foot_link']")
+        for collision in link.findall("collision"):
+            link.remove(collision)
+    toy = write_toy_robot(tmp_path, name="no_sole", urdf=ET.tostring(root, encoding="unicode"))
+    cfg = frax_config_for_preset(toy.preset)
+    assert cfg.contact_mode == "off" and cfg._sole_proxy_fallback
+    with pytest.raises(ValueError, match="real sole proxies"):
+        frax_config_for_preset(toy.preset, contact_mode="support")
+    motion = _make_walking_motion(n_frames=20)
+    pipe = FraxPipeline(
+        toy,
+        scaler_config=_scaler_for_walk(motion),
+        pipeline_config=PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0),
+        frax_config=FraxConfig.from_profile("emr", frame_bucket=32),
+    )
+    result = pipe.run(motion)
+    assert result.meta["frax"]["contact_mode"] == "off"
+    assert np.all(np.isfinite(result.joint_q))

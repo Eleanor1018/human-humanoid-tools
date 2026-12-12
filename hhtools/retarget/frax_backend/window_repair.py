@@ -38,6 +38,8 @@ JERK_TOL = 1e-4  # require strict peak link-jerk reduction
 STABLE_SUPPORT_CONF = 0.95  # minimum support confidence for active stance bounds
 SUPPORT_GAP_TOL = 2e-4  # 0.2 mm numerical tolerance on per-foot positive gap outside band
 SUPPORT_SLIP_TOL_MPS = 0.005  # 5 mm/s physical tolerance on added same-material-point slip
+SUPPORT_JOINT_JERK_REL_TOL = 0.02  # 2% relative non-regression tolerance on joint-space jerk
+SUPPORT_JOINT_JERK_ABS_TOL = 20.0  # rad/s^3 noise floor for near-static joint trajectories
 _MAX_WINDOW_SUPPORT_SLIP_PAIRS = 40  # cap (step, foot) octagon blocks per window
 _SUPPORT_TAN_COST_WEIGHT = 10.0  # smooth tangential velocity fidelity weight (dimensionless)
 _MAX_KERNELS_PER_SOLVER = 8
@@ -321,6 +323,14 @@ def link_jerks(
     return jp, jr
 
 
+def _joint_jerk_rms(q_act: NDArray[np.float64], fps: float) -> NDArray[np.float64]:
+    """Per-frame RMS actuated joint-space jerk (``rad/s^3``)."""
+    if len(q_act) < 4 or q_act.shape[1] == 0:
+        return np.zeros((0,), dtype=np.float64)
+    d3 = q_act[3:] - 3.0 * q_act[2:-1] + 3.0 * q_act[1:-2] - q_act[:-3]
+    return np.sqrt(np.mean(d3 * d3, axis=-1)) * (float(fps) ** 3)
+
+
 def _savgol_window(q: NDArray[np.float64], length: int, nq_floating: int) -> NDArray[np.float64]:
     from scipy.signal import savgol_filter
 
@@ -472,25 +482,25 @@ def _xy_octagon_dirs() -> NDArray[np.float64]:
     )
 
 
-def _support_masks_np(
+def _support_weights_np(
     side_indices: tuple[int, ...],
     frames: dict[str, NDArray],
     sl_start: int,
     sl_stop: int,
-) -> tuple[NDArray[np.bool_], NDArray[np.bool_], NDArray[np.bool_], bool]:
-    """Extract per-foot ``(stable_n, stable_t, is_flat, all_finite)`` masks."""
+) -> tuple[NDArray[np.float64], NDArray[np.bool_], NDArray[np.bool_], bool]:
+    """Extract per-foot ``(normal_weight, stable_t, is_flat, all_finite)`` masks."""
     t_len = max(0, sl_stop - sl_start)
     n_f = len(side_indices)
     sides = list(side_indices)
     if t_len == 0 or n_f == 0:
         empty = np.zeros((t_len, n_f), dtype=bool)
-        return empty, empty, empty, True
+        return empty.astype(np.float64), empty, empty, True
 
     if "support_mode" in frames:
         mode_raw = np.asarray(frames["support_mode"][sl_start:sl_stop], dtype=np.float64)[:, sides]
         if not np.all(np.isfinite(mode_raw)):
             empty = np.zeros((t_len, n_f), dtype=bool)
-            return empty, empty, empty, False
+            return empty.astype(np.float64), empty, empty, False
         mode = np.rint(mode_raw).astype(np.int64)
         non_swing = mode != 0
         is_flat = mode == 2
@@ -502,22 +512,22 @@ def _support_masks_np(
         plant_w = np.asarray(frames["plant_w"][sl_start:sl_stop], dtype=np.float64)[:, sides]
         if not np.all(np.isfinite(plant_w)):
             empty = np.zeros((t_len, n_f), dtype=bool)
-            return empty, empty, empty, False
-        stable_n = non_swing & (plant_w >= STABLE_SUPPORT_CONF)
+            return empty.astype(np.float64), empty, empty, False
+        normal_weight = np.where(non_swing, np.clip(plant_w, 0.0, 1.0), 0.0)
     else:
-        stable_n = np.zeros((t_len, n_f), dtype=bool)
+        normal_weight = np.zeros((t_len, n_f), dtype=np.float64)
 
     key = "support_tangent_w" if "support_tangent_w" in frames else "contact_w"
     if key in frames:
         contact_w = np.asarray(frames[key][sl_start:sl_stop], dtype=np.float64)[:, sides]
         if not np.all(np.isfinite(contact_w)):
             empty = np.zeros((t_len, n_f), dtype=bool)
-            return empty, empty, empty, False
-        stable_t = stable_n & (contact_w >= STABLE_SUPPORT_CONF)
+            return empty.astype(np.float64), empty, empty, False
+        stable_t = (normal_weight >= STABLE_SUPPORT_CONF) & (contact_w >= STABLE_SUPPORT_CONF)
     else:
         stable_t = np.zeros((t_len, n_f), dtype=bool)
 
-    return stable_n, stable_t, is_flat, True
+    return normal_weight, stable_t, is_flat, True
 
 
 class _WindowRepairKernels:
@@ -813,6 +823,9 @@ class _WindowRepairKernels:
         self.support_tangent_speed: float = 0.01
         self.support_covered_by_pfloor: bool = False
         self.support_foot_chains: NDArray[np.float64] = np.zeros((0, self.n_act), dtype=np.float64)
+        self.support_foot_links: NDArray[np.bool_] = np.zeros(
+            (0, len(self.link_joints)), dtype=bool
+        )
         if self.support is not None:
             try:
                 sup_j = np.asarray(self.support.joint_idx, dtype=np.int64).reshape(-1)
@@ -866,6 +879,19 @@ class _WindowRepairKernels:
                             fc = np.maximum(fc, self.chain_of_link[col[int(j_pt)]])
                         foot_chains.append(fc)
                     self.support_foot_chains = np.stack(foot_chains, axis=0)
+                    # Track detector links coupled to each support foot (root + leg chain).
+                    foot_links = np.zeros((len(raw_slices), len(self.link_joints)), dtype=bool)
+                    for fi, (s0, s1) in enumerate(raw_slices):
+                        if self.nf > 0:
+                            foot_links[fi, 0] = True
+                        for j_pt in sup_j[s0:s1].tolist():
+                            foot_links[fi, col[int(j_pt)]] = True
+                        if self.n_act > 0:
+                            shared = (self.chain_of_link > 0.0) & (
+                                self.support_foot_chains[fi][None, :] > 0.0
+                            )
+                            foot_links[fi] |= shared.any(axis=1)
+                    self.support_foot_links = foot_links
                     # Avoid duplicating lower-bound floor rows when PointFloorConstraint matches.
                     if (
                         self.pfloor is not None
@@ -1240,6 +1266,33 @@ class _WindowRepairKernels:
             h_cat = h_cat[rr_idx]
         return g_cat, h_cat
 
+    def _support_points_and_min_jax(
+        self, tfs: Any, jv: Any, jw: Any
+    ) -> tuple[Any, Any, Any, Any]:
+        """World support points, 3D point Jacobians, and exact per-foot min gap & z-Jacobian."""
+        import jax.numpy as jnp
+        from frax.utils.spatial_utils import point_jacobians
+
+        sup_j_idx = jnp.asarray(self.support_joint_idx, dtype=jnp.int32)
+        sup_pts_j = jnp.asarray(self.support_pts, dtype=tfs.dtype)
+        tfs_sup = tfs[sup_j_idx]
+        r_sup_w = jnp.einsum("nab,nb->na", tfs_sup[:, :3, :3], sup_pts_j)
+        pw_sup = tfs_sup[:, :3, 3] + r_sup_w
+        j_sup_3d = point_jacobians(jv[sup_j_idx], jw[sup_j_idx], r_sup_w)
+        z_rel = pw_sup[:, 2] - jnp.asarray(self.support_floor_z, dtype=tfs.dtype)
+
+        min_gaps: list[Any] = []
+        min_jzs: list[Any] = []
+        for s0, s1 in self.support_slices:
+            z_f = z_rel[s0:s1]
+            gap = jnp.min(z_f)
+            # At a tie any convex combination of active rows is a valid
+            # generalized derivative. Avoid a vertex-order bias on flat feet.
+            active = (z_f <= gap + 1e-10).astype(z_f.dtype)
+            min_gaps.append(gap)
+            min_jzs.append((active / active.sum()) @ j_sup_3d[s0:s1, 2, :])
+        return pw_sup, j_sup_3d, jnp.stack(min_gaps, axis=0), jnp.stack(min_jzs, axis=0)
+
     def _floor_rows_per_frame(self, k_rows: int) -> int:
         n_f = sum(min(int(k_rows), len(pts)) for _, _, pts in self.foot_groups)
         n_b = min(int(k_rows), len(self.body_col)) if self.has_bfloor else 0
@@ -1413,8 +1466,6 @@ class _WindowRepairKernels:
         sup_band = float(self.support_band)
         has_sup_up = has_sup and n_active > 0
         if has_sup:
-            from frax.utils.spatial_utils import point_jacobians
-
             sup_j_idx = jnp.asarray(self.support_joint_idx, dtype=jnp.int32)
             sup_pts_j = jnp.asarray(self.support_pts, dtype=jnp.float64)
             sup_sides_j = jnp.asarray(self.support_side_indices, dtype=jnp.int32)
@@ -1430,7 +1481,6 @@ class _WindowRepairKernels:
             )
             oct_dirs_j = jnp.asarray(_xy_octagon_dirs(), dtype=jnp.float64)
         else:
-            point_jacobians = None
             sup_j_idx = None
             sup_pts_j = None
             sup_sides_j = None
@@ -1562,9 +1612,7 @@ class _WindowRepairKernels:
             }
             if has_sup:
                 assert self.support is not None
-                assert point_jacobians is not None
-                sup_gap, sup_jac, sup_wn, sup_wt = self.support.selected_with_fk(tfs, jv, jw, ref)
-                sup_gap = jnp.asarray(sup_gap, dtype=q.dtype).reshape(n_sup_f)
+                _, sup_jac, sup_wn, sup_wt = self.support.selected_with_fk(tfs, jv, jw, ref)
                 sup_jac = jnp.asarray(sup_jac, dtype=q.dtype).reshape(n_sup_f, 3, nv)
                 sup_wn = jnp.asarray(sup_wn, dtype=q.dtype).reshape(n_sup_f)
                 sup_wt = jnp.asarray(sup_wt, dtype=q.dtype).reshape(n_sup_f)
@@ -1581,9 +1629,13 @@ class _WindowRepairKernels:
                 wt_eff_f = jnp.where(non_swing_f, jnp.clip(sup_wt, 0.0, 1.0), 0.0)
                 stable_t_f = stable_n_f & (wt_eff_f >= STABLE_SUPPORT_CONF)
 
-                # Fixed linearized normal gap upper rows: J_z dx <= max(band, base_gap) - gap.
-                g_sup_up_raw = sup_jac[:, 2, :] @ e_sel.T
-                h_sup_up_raw = (sup_band + sl_sup_gap_f) - sup_gap
+                pw_sup, j_sup_3d, sup_min_gap, sup_min_jz = self._support_points_and_min_jax(
+                    tfs, jv, jw
+                )
+                # Linearized exact-min normal gap upper rows:
+                # J_min_z dx <= max(band, base_gap) - min_gap.
+                g_sup_up_raw = sup_min_jz @ e_sel.T
+                h_sup_up_raw = (sup_band + sl_sup_gap_f) - sup_min_gap
                 out_ft["G_sup_up"] = jnp.where(stable_n_f[:, None], g_sup_up_raw, 0.0)
                 out_ft["h_sup_up"] = jnp.where(
                     stable_n_f, h_sup_up_raw, jnp.asarray(1e6, dtype=q.dtype)
@@ -1592,11 +1644,7 @@ class _WindowRepairKernels:
                 out_ft["sup_J_xy_full"] = sup_jac[:, :2, :]
                 out_ft["sup_stable_t"] = stable_t_f
                 out_ft["sup_is_flat"] = is_flat_f
-
-                tfs_sup = tfs[sup_j_idx]
-                r_sup_w = jnp.einsum("nab,nb->na", tfs_sup[:, :3, :3], sup_pts_j)
-                out_ft["pw_sup"] = tfs_sup[:, :3, 3] + r_sup_w
-                j_sup_3d = point_jacobians(jv[sup_j_idx], jw[sup_j_idx], r_sup_w)
+                out_ft["pw_sup"] = pw_sup
                 out_ft["J_sup_xy"] = jnp.einsum("ndv,mv->ndm", j_sup_3d[:, :2, :], e_sel)
             return out_ft
 
@@ -2016,16 +2064,54 @@ class _WindowRepairKernels:
             )
             ws0 = jnp.zeros((n_rows,), dtype=q_win.dtype)
             v_start = violation(q_win)
+            seed_alpha: Any = None
             if has_sup:
-                # A smoothed seed may already violate contact. Only keep it when
-                # feasible, otherwise linearize at the current solved trajectory.
-                feasible = jnp.isfinite(v_start) & (v_start <= 0.5 * GUARD_TOL)
-                q_win = jnp.where(feasible, q_win, q_reference)
-                v_start = jnp.where(feasible, v_start, violation(q_reference))
+                # Backtrack an infeasible smoothed seed toward q_reference so a
+                # feasible fraction is retained instead of discarding the seed.
+                v_ref = violation(q_reference)
+                seed_tol = jnp.asarray(0.5 * GUARD_TOL, dtype=q_win.dtype)
+                v_seed_ok = jnp.where(
+                    jnp.isfinite(v_ref), jnp.maximum(v_ref, seed_tol), seed_tol
+                )
+                seed_finite = jnp.all(jnp.isfinite(q_win))
+                q_seed_init = jnp.where(seed_finite, q_win, q_reference)
+                v_seed_init = jnp.where(seed_finite, v_start, v_ref)
+                d_seed = jax.vmap(robot.difference)(q_reference, q_seed_init)
+                min_seed_alpha = jnp.asarray(1.0 / 64.0, dtype=q_win.dtype)
+                half_alpha = jnp.asarray(0.5, dtype=q_win.dtype)
+
+                def _seed_cond(state: Any) -> Any:
+                    alpha, q_s, v_s = state
+                    ok = jnp.all(jnp.isfinite(q_s)) & jnp.isfinite(v_s) & (v_s <= v_seed_ok)
+                    return seed_finite & (~ok) & (alpha > min_seed_alpha)
+
+                def _seed_body(state: Any) -> Any:
+                    alpha_new = half_alpha * state[0]
+                    q_a = jax.vmap(lambda qq, dx: robot.integrate(qq, dx, alpha_new))(
+                        q_reference, d_seed
+                    )
+                    return alpha_new, q_a, violation(q_a)
+
+                alpha_try, q_try, v_try = jax.lax.while_loop(
+                    _seed_cond,
+                    _seed_body,
+                    (jnp.asarray(1.0, dtype=q_win.dtype), q_seed_init, v_seed_init),
+                )
+                feasible = (
+                    seed_finite
+                    & jnp.all(jnp.isfinite(q_try))
+                    & jnp.isfinite(v_try)
+                    & (v_try <= v_seed_ok)
+                )
+                q_win = jnp.where(feasible, q_try, q_reference)
+                v_start = jnp.where(feasible, v_try, v_ref)
+                seed_alpha = jnp.where(
+                    feasible, alpha_try, jnp.asarray(0.0, dtype=q_win.dtype)
+                )
             (q_out, _, _), hist = jax.lax.scan(
                 one_iter, (q_win, ws0, v_start), None, length=s.iterations
             )
-            return {
+            out_sqp: dict[str, Any] = {
                 "q": q_out,
                 "track0": hist["track"][0],
                 "track": hist["track"][-1],
@@ -2033,6 +2119,9 @@ class _WindowRepairKernels:
                 "qp_ok": hist["qp_ok"],
                 "step_accepted": hist["step_accepted"],
             }
+            if has_sup:
+                out_sqp["seed_alpha"] = seed_alpha
+            return out_sqp
 
         if has_sup:
 
@@ -2171,13 +2260,20 @@ class _ClipState:
         self.cur_rows: dict[str, dict[int, NDArray[np.float64]]] = {kk: {} for kk in self.keys}
         self.base_tf: NDArray[np.float64] | None = None
         self.support_stable_n: NDArray[np.bool_] | None = None
+        self.support_stable_t: NDArray[np.bool_] | None = None
+        self.support_is_flat: NDArray[np.bool_] | None = None
         self.support_stable_any: NDArray[np.bool_] | None = None
         self.base_sup_cap_disp: NDArray[np.float64] | None = None
         if k.has_support:
             self.base_tf = self.tf.copy()
-            st_n, _, _, ok_sup = _support_masks_np(k.support_side_indices, frames, 0, len(q_sol))
+            normal_w, st_t, is_flat, ok_sup = _support_weights_np(
+                k.support_side_indices, frames, 0, len(q_sol)
+            )
             if ok_sup:
+                st_n = normal_w >= STABLE_SUPPORT_CONF
                 self.support_stable_n = st_n
+                self.support_stable_t = st_t
+                self.support_is_flat = is_flat
                 self.support_stable_any = st_n.any(axis=1)
             _, base_disp = k._support_step_disp_np(self.tf)
             self.base_sup_cap_disp = np.maximum(k.support_tangent_speed / self.fps, base_disp)
@@ -2264,22 +2360,63 @@ def _detect(
             )
         )
         act = np.zeros(len(near), dtype=bool)
+        lo_idx = np.maximum(near - 1, 0)
         if k.n_act > 0:
             joints = q[:, k.nq_f :]
-            lo_idx = np.maximum(near - 1, 0)
             if k.v_cap is not None:
                 vel = np.abs(joints[near] - joints[lo_idx]) * fps
                 act |= (vel >= 0.98 * k.v_cap[None, :]).any(axis=1) & (near > 0)
             near_lo = k.has_lo & (joints[near] <= k.q_min + 1e-3)
             near_hi = k.has_hi & (joints[near] >= k.q_max - 1e-3)
             act |= (near_lo | near_hi).any(axis=1)
+        near_thresh = s.near_mm * 1e-3
+        cur_near: dict[str, NDArray[np.float64]] = {}
         if st.keys:
             cur_near = st.cur_at(near)
-            near_thresh = s.near_mm * 1e-3
             for kk in st.keys:
                 act |= cur_near[kk].min(axis=-1) < near_thresh
-        if st.support_stable_any is not None:
-            act |= st.support_stable_any[near]
+        if (
+            st.support_stable_n is not None
+            and st.support_stable_t is not None
+            and st.support_is_flat is not None
+            and "support_floor" in cur_near
+        ):
+            # Trigger on support constraints only when a stance bound is near/violated on a
+            # foot coupled to a popped link, never unconditionally on every stance frame.
+            pop_valid = pop.copy()
+            if valid_lo > 0:
+                pop_valid[:valid_lo] = False
+            if valid_hi < len(pop_valid):
+                pop_valid[valid_hi:] = False
+            pop_near_link = maximum_filter1d(
+                pop_valid.astype(np.int8), st.nb_footprint, axis=0, mode="constant"
+            ).astype(bool)[near]
+            gap_near = k._support_foot_gaps_np(cur_near["support_floor"])
+            pw_cur = k._support_points_world_np(st.tf[near])
+            pw_prev = k._support_points_world_np(st.tf[lo_idx])
+            z_mid = 0.5 * (pw_cur[:, :, 2] + pw_prev[:, :, 2]) - k.support_floor_z
+            speed_xy = np.linalg.norm(pw_cur[:, :, :2] - pw_prev[:, :, :2], axis=-1) * float(fps)
+            slip_thresh = max(0.98 * k.support_tangent_speed, 1e-6)
+            for f_idx, (s0, s1) in enumerate(k.support_slices):
+                coupled = pop_near_link[:, k.support_foot_links[f_idx]].any(axis=1)
+                if not np.any(coupled):
+                    continue
+                up_near = st.support_stable_n[near, f_idx] & (
+                    (k.support_band - gap_near[:, f_idx]) < near_thresh
+                )
+                zf = z_mid[:, s0:s1]
+                zmin = zf.min(axis=1, keepdims=True)
+                flat_st = st.support_is_flat[lo_idx, f_idx] & st.support_is_flat[near, f_idx]
+                thresh = np.where(flat_st[:, None], max(0.5 * k.support_band, 1e-4), 1e-4)
+                pt_ok = zf <= (zmin + thresh)
+                slip_f = np.where(pt_ok, speed_xy[:, s0:s1], 0.0).max(axis=1)
+                st_t_f = (
+                    st.support_stable_t[lo_idx, f_idx]
+                    & st.support_stable_t[near, f_idx]
+                    & (near > 0)
+                )
+                slip_near = st_t_f & (slip_f >= slip_thresh)
+                act |= coupled & (up_near | slip_near)
         active = np.zeros(n, dtype=bool)
         active[near[act]] = True
         frame_pop &= maximum_filter1d(
@@ -2366,16 +2503,18 @@ def _guard_support(  # noqa: PLR0911 - early exits report the first failing inva
 ) -> str:
     """Reject worsened actual per-foot positive gap outside band or added stance slip."""
     lo_s, hi_s = max(a - 1, 0), min(b + 1, len(cand))
-    stable_n, stable_t, is_flat, ok_sup = _support_masks_np(
+    normal_w, stable_t, is_flat, ok_sup = _support_weights_np(
         k.support_side_indices, frames, lo_s, hi_s
     )
     if not ok_sup:
         return "nonfinite"
 
-    # 1. Per-foot positive gap outside band during stable normal stance on [a, b).
-    st_n_win = stable_n[a - lo_s : b - lo_s]
+    # 1. Even a fading stance must not acquire a large gap in one repair.
+    # Grant up to one frame of release, tapering to the strict stable bound.
+    # A true swing has no normal constraint. Use the physical per-frame speed.
+    weight = normal_w[a - lo_s : b - lo_s]
     tf_b_slice: NDArray[np.float64] | None = None
-    if np.any(st_n_win):
+    if np.any(weight > 0.0):
         sf_new = vals["support_floor"]
         sf_old = base_vals.get("support_floor")
         if sf_old is None:
@@ -2394,9 +2533,12 @@ def _guard_support(  # noqa: PLR0911 - early exits report the first failing inva
             return "nonfinite"
         excess_new = np.maximum(0.0, gap_new - k.support_band)
         excess_old = np.maximum(0.0, gap_old - k.support_band)
-        worse_gap = np.where(st_n_win, excess_new - excess_old, 0.0)
-        if np.any(worse_gap > SUPPORT_GAP_TOL):
-            t_rel, f_idx = np.unravel_index(int(np.argmax(worse_gap)), worse_gap.shape)
+        release = np.maximum(0.0, 1.0 - weight / STABLE_SUPPORT_CONF)
+        allowance = SUPPORT_GAP_TOL + release * float(k.support.release_speed) / float(fps)
+        worse_gap = np.where(weight > 0.0, excess_new - excess_old, 0.0)
+        violation = worse_gap - allowance
+        if np.any(violation > 0.0):
+            t_rel, f_idx = np.unravel_index(int(np.argmax(violation)), violation.shape)
             return f"support_gap:{1e3 * float(worse_gap[t_rel, f_idx]):.2f}mm@{a + int(t_rel)}"
 
     # 2. Same-material-point XY slip during stable tangential support including window boundaries.
@@ -2442,6 +2584,41 @@ def _guard_support(  # noqa: PLR0911 - early exits report the first failing inva
     return ""
 
 
+def _guard_joint_jerk(
+    k: _WindowRepairKernels,
+    cand: NDArray[np.float64],
+    q_sol: NDArray[np.float64],
+    a: int,
+    b: int,
+    lo: int,
+    hi: int,
+    fps: float,
+    q_prev: NDArray[np.float64] | None,
+) -> str:
+    """Reject joint-space jerk P95 or peak regressions beyond tolerance on support repairs."""
+    if q_prev is not None:
+        q_old_win = cand[lo:hi].copy()
+        q_old_win[a - lo : b - lo] = q_prev
+    else:
+        q_old_win = q_sol[lo:hi]
+    jj_n = _joint_jerk_rms(cand[lo:hi, k.nq_f :], fps)
+    jj_o = _joint_jerk_rms(q_old_win[:, k.nq_f :], fps)
+    if not (np.all(np.isfinite(jj_n)) and np.all(np.isfinite(jj_o))):
+        return "nonfinite"
+    if len(jj_n) == 0:
+        return ""
+    jj_abs_tol = SUPPORT_JOINT_JERK_ABS_TOL
+    p95_n = float(np.percentile(jj_n, 95))
+    p95_o = float(np.percentile(jj_o, 95))
+    max_n = float(jj_n.max())
+    max_o = float(jj_o.max())
+    if p95_n > (1.0 + SUPPORT_JOINT_JERK_REL_TOL) * p95_o + jj_abs_tol:
+        return f"joint_jerk:p95:{p95_n:.1f}>{p95_o:.1f}"
+    if max_n > (1.0 + SUPPORT_JOINT_JERK_REL_TOL) * max_o + jj_abs_tol:
+        return f"joint_jerk:peak:{max_n:.1f}>{max_o:.1f}"
+    return ""
+
+
 def _guard(  # noqa: PLR0911 - sequential early-exit safety checks
     k: _WindowRepairKernels,
     cand: NDArray[np.float64],
@@ -2454,6 +2631,7 @@ def _guard(  # noqa: PLR0911 - sequential early-exit safety checks
     tf_cur: NDArray[np.float64],
     frames: dict[str, NDArray] | None = None,
     tf_base: NDArray[np.float64] | None = None,
+    q_prev: NDArray[np.float64] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Strict non-degradation guard on geometry, limits, speed caps, root cap, and jerk."""
     if not np.all(np.isfinite(cand[a:b])):
@@ -2532,6 +2710,10 @@ def _guard(  # noqa: PLR0911 - sequential early-exit safety checks
         return "nonfinite", {}
     if not (jn <= jo - JERK_TOL):
         return "not_smoother", {}
+    if k.has_support and k.n_act > 0:
+        jj_reason = _guard_joint_jerk(k, cand, q_sol, a, b, lo, hi, fps, q_prev)
+        if jj_reason:
+            return jj_reason, {}
     return "", {"tf": tf_new, "vals": vals, "lo": lo}
 
 
@@ -2860,6 +3042,7 @@ def repair_solved_trajectory(
                     st.tf,
                     frames=frames,
                     tf_base=st.base_tf,
+                    q_prev=prev,
                 )
                 if reason:
                     q[a:b] = prev
@@ -2885,6 +3068,8 @@ __all__ = [
     "JERK_TOL",
     "STABLE_SUPPORT_CONF",
     "SUPPORT_GAP_TOL",
+    "SUPPORT_JOINT_JERK_ABS_TOL",
+    "SUPPORT_JOINT_JERK_REL_TOL",
     "SUPPORT_SLIP_TOL_MPS",
     "WindowRepairSettings",
     "bspline_basis",

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { FraxContactField, type FraxContactMode } from "@/components/FraxContactField";
 import { Field, fieldClass } from "@/components/Field";
 import { CalibrationEditor } from "@/components/CalibrationEditor";
 import {
@@ -254,11 +255,13 @@ export function HumanToRobotView({
   const [backend, setBackend] = useState<Backend>("newton");
   const [backendTouched, setBackendTouched] = useState(false);
   const [fraxProfile, setFraxProfile] = useState<"" | FraxProfile>("emr");
+  const [contact, setContact] = useState<"" | FraxContactMode>("");
   const [handRetargetMode, setHandRetargetMode] = useState<"" | HandRetargetMode>("");
   const [useRefinedObjectPoses, setUseRefinedObjectPoses] = useState(true);
-  const [windowRepair, setWindowRepair] = useState(true);
+  const [windowRepair, setWindowRepair] = useState(false);
   const hasObjects = Boolean(motion?.objects?.length);
   const hasScene = Boolean(motion?.terrain || hasObjects);
+  const fraxContactMode = hasScene && contact === "hierarchical" ? "" : contact;
   const fraxAvailable = useFraxAvailable();
   useDefaultIkBackend(backend, setBackend, fraxAvailable, backendTouched);
   const actionRequest = useRef<AbortController | null>(null);
@@ -734,6 +737,7 @@ export function HumanToRobotView({
           ...(backend === "frax"
             ? {
                 ...(fraxProfile ? { frax_profile: fraxProfile } : {}),
+                ...(fraxContactMode ? { frax_contact_mode: fraxContactMode } : {}),
                 ...(handRetargetMode ? { hand_retarget_mode: handRetargetMode } : {}),
                 ...(fraxProfile !== "legacy" && hasObjects && useRefinedObjectPoses
                   ? { use_refined_object_poses: true }
@@ -1023,6 +1027,7 @@ export function HumanToRobotView({
                     disabled={Boolean(busy || session)}
                     onChange={(event) => {
                       setFraxProfile(event.currentTarget.value as "" | FraxProfile);
+                      setContact("");
                       clearResult();
                     }}
                   >
@@ -1040,6 +1045,16 @@ export function HumanToRobotView({
                     </option>
                   </select>
                 </Field>
+                <FraxContactField
+                  value={fraxContactMode}
+                  legacy={fraxProfile === "legacy"}
+                  scene={hasScene}
+                  disabled={Boolean(busy || session)}
+                  onChange={(mode) => {
+                    setContact(mode);
+                    clearResult();
+                  }}
+                />
                 {!hasScene && (
                   <label className="flex min-h-7 items-center gap-2 text-xs text-foreground">
                     <input

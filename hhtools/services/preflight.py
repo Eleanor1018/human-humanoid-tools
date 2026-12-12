@@ -424,14 +424,21 @@ def _contact_parameter(
 
 
 def _resolve_frax_contact(
-    parameters: dict[str, Any], preset: RobotPreset, *, scene: bool
+    parameters: dict[str, Any],
+    preset: RobotPreset,
+    *,
+    scene: bool,
+    checks: list[PreflightCheck] | None = None,
 ) -> None:
     """Freeze the robot-specific FRAX profile and contact mode before hashing a plan.
 
     The configuration module is solver-free. This also catches a conflicting
     robot.yaml override without starting JAX or loading the robot model.
     """
-    from hhtools.retarget.frax_backend.config import frax_config_for_preset
+    from hhtools.retarget.frax_backend.config import (
+        MissingSoleGeometryError,
+        frax_config_for_preset,
+    )
 
     overrides = {}
     if "frax_profile" in parameters:
@@ -439,7 +446,13 @@ def _resolve_frax_contact(
     if "frax_contact_mode" in parameters:
         overrides["contact_mode"] = parameters["frax_contact_mode"]
     try:
-        config = frax_config_for_preset(preset, **overrides)
+        config = frax_config_for_preset(preset, scene=scene, **overrides)
+    except MissingSoleGeometryError:
+        _fail(
+            "INVALID_PARAMETER",
+            "Support contact requires mapped foot geometry. Configure soles or select off.",
+            details={"parameter": "frax_contact_mode", "allowed": ["off"], "robot_id": preset.name},
+        )
     except (TypeError, ValueError):
         _fail(
             "INVALID_PARAMETER",
@@ -461,6 +474,15 @@ def _resolve_frax_contact(
             "INVALID_PARAMETER",
             "Hierarchical contact requires flat motion. Use support or off for scenes.",
             details={"parameter": "frax_contact_mode", "allowed": ["support", "off"]},
+        )
+    if checks is not None and config._sole_proxy_fallback:
+        checks.append(
+            _check(
+                "ROBOT_SOLE_PROXY_MISSING",
+                PreflightCheckLevel.WARNING,
+                "No mapped foot geometry. Implicit FRAX support contact was disabled.",
+                details={"frax_contact_mode": "off", "robot_id": preset.name},
+            )
         )
     parameters.update(frax_profile=config.profile, frax_contact_mode=config.contact_mode)
 
@@ -1712,6 +1734,7 @@ class PreflightService:
                     parameters,
                     preset,
                     scene=_is_scene_motion(motion_inspection),
+                    checks=checks,
                 )
             checks.append(
                 _check(

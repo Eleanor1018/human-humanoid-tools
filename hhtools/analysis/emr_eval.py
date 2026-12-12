@@ -81,6 +81,9 @@ SELF_PEN_THRESHOLDS_MM: tuple[int, ...] = (1, 10)
 LIMIT_TOL_RAD = 1e-3
 JUMP_RAD = 0.5
 JUMP_SOURCE_SLOW_RAD = 0.25
+# Negligible noise floor (rad/s^3) for paired per-(robot, clip) joint_jerk checks
+# when a baseline clip has zero or near-zero jerk.
+PAIRED_JERK_NOISE_FLOOR_RAD_S3 = 1e-6
 
 DEFAULT_SOURCE_CONTACT_HEIGHT_M = 0.03
 DEFAULT_SOURCE_CONTACT_SPEED_MPS = 0.30
@@ -201,7 +204,7 @@ class EMREvalResult:
     limb_dir_mean_deg: float | None = None
 
     # Smoothness, feasibility, solver telemetry
-    joint_jerk: float = 0.0
+    joint_jerk: float = 0.0  # RMS L2 third-difference joint jerk (rad/s^3)
     joint_jump_rate: float = 0.0
     unexplained_jump_rate: float = 0.0
     limit_violation_rad: float = 0.0
@@ -233,8 +236,8 @@ class EMREvalResult:
     longest_float_10mm_frames: int | None = None
     longest_float_10mm_per_foot: tuple[int | None, int | None] | None = None
     false_attachment_proxy_rate_5mm: float | None = None
-    same_point_slide_mm: float | None = None
-    same_point_slide_mps: float | None = None
+    same_point_slide_mm: float | None = None  # mm/frame over source-stance pairs (t & t+1)
+    same_point_slide_mps: float | None = None  # m/s over source-stance pairs (t & t+1)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -647,6 +650,21 @@ def _prim_lowest_world_points_batch(
     )
     p_w = c_w + np.einsum("tab,tb->ta", r_g, p_loc)
     return z_min, p_w
+
+
+def _transport_world_points_to_next_frame(
+    p_w_t: NDArray[np.float64],
+    rot_w: NDArray[np.float64],
+    pos_w: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Transport frame-``t`` world points rigidly attached to a body into frame ``t+1``.
+
+    Expresses ``p_w_t`` (shape ``(T-1, 3)``, m) in the owning body's local frame at
+    frame ``t`` and maps that exact same local material point into world coordinates
+    at frame ``t+1`` (preserving geom local offsets/rotations and body rigid motion).
+    """
+    q_body = np.einsum("tab,ta->tb", rot_w[:-1], p_w_t - pos_w[:-1])
+    return np.einsum("tab,tb->ta", rot_w[1:], q_body) + pos_w[1:]
 
 
 def _geom_bounds_in_body(
@@ -1330,7 +1348,7 @@ def evaluate_retargeted_motion(
     if n_frames > 0:
         for side_idx, side_bids in enumerate((left_foot_bids, right_foot_bids)):
             side_chunks: list[NDArray[np.float64]] = []
-            hull_chunks: list[NDArray[np.float64]] = []
+            same_pt_next_chunks: list[NDArray[np.float64]] = []
             for bid in sorted(side_bids):
                 r_b_all = body_world_rot[:, bid]
                 p_b_all = body_world_pos[:, bid]
@@ -1338,14 +1356,22 @@ def evaluate_retargeted_motion(
                 if pts is not None and pts.shape[0] > 0:
                     world_pts = np.einsum("tab,pb->tpa", r_b_all, pts) + p_b_all[:, None, :]
                     side_chunks.append(world_pts)
-                    hull_chunks.append(world_pts)
+                    if n_frames > 1:
+                        same_pt_next_chunks.append(world_pts[1:])
                 for tag, c_b, r_b, sz in body_prims.get(bid, ()):
                     _, p_w_batch = _prim_lowest_world_points_batch(
                         tag, c_b, r_b, sz, r_b_all, p_b_all
                     )
                     side_chunks.append(p_w_batch[:, None, :])
+                    if n_frames > 1:
+                        p_next_prim = _transport_world_points_to_next_frame(
+                            p_w_batch[:-1], r_b_all, p_b_all
+                        )
+                        same_pt_next_chunks.append(p_next_prim[:, None, :])
             if side_chunks:
-                pooled = np.concatenate(side_chunks, axis=1)  # (T, N_pts, 3)
+                pooled = (
+                    side_chunks[0] if len(side_chunks) == 1 else np.concatenate(side_chunks, axis=1)
+                )  # (T, N_pts, 3)
                 zs = pooled[:, :, 2]
                 best_z = np.min(zs, axis=1)
                 near = zs <= best_z[:, None] + 0.01
@@ -1353,16 +1379,20 @@ def evaluate_retargeted_motion(
                 best_xy = np.sum(pooled[:, :, :2] * near[:, :, None], axis=1) / counts[:, None]
                 foot_z_min[:, side_idx] = best_z
                 foot_xy_low[:, side_idx] = best_xy
-            if hull_chunks and n_frames > 1:
-                hull_pooled = (
-                    hull_chunks[0] if len(hull_chunks) == 1 else np.concatenate(hull_chunks, axis=1)
-                )  # (T, N_hull, 3)
-                # Track the lowest hull vertex at frame t using the same local point at t+1.
-                low_idx = np.argmin(hull_pooled[:-1, :, 2], axis=1)
-                t_idx = np.arange(n_frames - 1)
-                p_t = hull_pooled[t_idx, low_idx, :2]
-                p_next = hull_pooled[t_idx + 1, low_idx, :2]
-                foot_same_pt_disp[:, side_idx] = np.linalg.norm(p_next - p_t, axis=-1)
+                if n_frames > 1:
+                    pts_next = (
+                        same_pt_next_chunks[0]
+                        if len(same_pt_next_chunks) == 1
+                        else np.concatenate(same_pt_next_chunks, axis=1)
+                    )  # (T-1, N_pts, 3)
+                    # Choose the true lowest sole support point at frame t across both
+                    # polyhedral hulls and curved primitives, then measure the horizontal
+                    # displacement of that exact same body-local point at frame t+1 (m).
+                    low_idx = np.argmin(zs[:-1], axis=1)
+                    t_idx = np.arange(n_frames - 1)
+                    p_t = pooled[t_idx, low_idx, :2]
+                    p_next = pts_next[t_idx, low_idx, :2]
+                    foot_same_pt_disp[:, side_idx] = np.linalg.norm(p_next - p_t, axis=-1)
 
         for bid in body_nonfoot_bids:
             r_b_all = body_world_rot[:, bid]
@@ -1461,8 +1491,8 @@ def evaluate_retargeted_motion(
     longest_float_10mm_frames: int | None = None
     longest_float_10mm_per_foot: tuple[int | None, int | None] | None = None
     false_attachment_proxy_rate_5mm: float | None = None
-    same_point_slide_mm: float | None = None
-    same_point_slide_mps: float | None = None
+    same_point_slide_mm: float | None = None  # mm/frame over source-stance pairs (t & t+1)
+    same_point_slide_mps: float | None = None  # m/s over source-stance pairs (t & t+1)
 
     if has_source_labels:
         valid_contact_count = int(np.count_nonzero(valid_contact))
@@ -1493,9 +1523,11 @@ def evaluate_retargeted_motion(
                 np.mean(foot_above[valid_noncontact] <= FALSE_ATTACHMENT_PROXY_HEIGHT_M)
             )
 
-        # Independent same-material-point horizontal slide masked by source at t.
+        # Independent same-material-point horizontal slide over source-stance step
+        # pairs where both endpoints t and t+1 are in source contact (excludes lift-off).
         if n_frames > 1:
-            valid_same_pt = contact_mask[:-1] & np.isfinite(foot_same_pt_disp)
+            same_pt_pair_contact = contact_mask[:-1] & contact_mask[1:]
+            valid_same_pt = same_pt_pair_contact & np.isfinite(foot_same_pt_disp)
             if np.any(valid_same_pt):
                 same_pt_steps = foot_same_pt_disp[valid_same_pt]
                 same_point_slide_mm = float(np.mean(same_pt_steps) * 1e3)
@@ -2064,6 +2096,14 @@ def check_pareto_gate(
 ) -> ParetoGateResult:
     """Verify the Section 2.3 Pareto non-regression gate over paired clips.
 
+    In addition to aggregate P95/P05 checks, guards each matched
+    ``(robot_name, clip_name)`` pair against ``joint_jerk`` (rad/s^3) relative
+    regressions using ``p95_rel_tols.get("joint_jerk", p95_rel_tol)`` and the
+    negligible near-zero noise floor ``PAIRED_JERK_NOISE_FLOOR_RAD_S3``
+    (1e-6 rad/s^3). Duplicate ``(robot_name, clip_name)`` keys raise
+    ``ValueError`` deterministically; unpaired baseline clips are hard failures
+    while extra unpaired candidate clips are excluded from paired comparisons.
+
     Args:
         allow_underground_baseline_datum: When ``True``, matched clips where
             ``baseline.floor_pen_max_mm > 5.0`` (i.e. the baseline itself sinks
@@ -2241,6 +2281,34 @@ def check_pareto_gate(
                 regressions.append(
                     f"{m} p05 regressed: {s.baseline_p05:.4g} -> {s.candidate_p05:.4g}"
                 )
+
+        if m == "joint_jerk":
+            # Paired per-(robot, clip) jerk regression guard (rad/s^3) alongside
+            # aggregate P95 so high-jerk clips cannot mask relative regressions on
+            # lower-jerk clips. Uses only a negligible noise floor for near-zero
+            # baselines (never the aggregate abs_tol) so moderate-jerk clips cannot
+            # hide relative regressions.
+            for k in matched_keys:
+                bv = base_by_key[k].joint_jerk
+                cv = cand_by_key[k].joint_jerk
+                if bv is None or cv is None:
+                    continue
+                b_jerk = float(bv)
+                c_jerk = float(cv)
+                if not (math.isfinite(b_jerk) and math.isfinite(c_jerk)):
+                    continue
+                pair_tol = max(PAIRED_JERK_NOISE_FLOOR_RAD_S3, abs(b_jerk) * rel_tol)
+                if c_jerk > b_jerk + pair_tol:
+                    if abs(b_jerk) > PAIRED_JERK_NOISE_FLOOR_RAD_S3:
+                        pct = (c_jerk - b_jerk) / abs(b_jerk) * 100.0
+                        pct_str = f" ({pct:+.1f}%)"
+                    else:
+                        pct_str = ""
+                    regressions.append(
+                        f"{k[0]}:{k[1]} joint_jerk regressed: "
+                        f"{b_jerk:.4g} -> {c_jerk:.4g} rad/s^3{pct_str} "
+                        f"(tol {pair_tol:.4g} rad/s^3)"
+                    )
 
     # Significant improvement checks (aligned with Section 2.3 targets).
     improvement_rules: tuple[tuple[str, str, float], ...] = (

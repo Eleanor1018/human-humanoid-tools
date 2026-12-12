@@ -1,3 +1,4 @@
+import type { FraxContactMode } from "@/components/FraxContactField";
 /** Typed FastAPI boundary for the Robot -> Robot workflow. */
 
 import {
@@ -274,6 +275,7 @@ export async function runR2rRetarget(
     readonly backend: R2rBackend;
     readonly retargetFps?: number;
     readonly fraxProfile?: R2rFraxProfile;
+    readonly fraxContactMode?: FraxContactMode;
     readonly useRefinedObjectPoses?: boolean;
     readonly windowRepair?: boolean;
   },
@@ -289,6 +291,9 @@ export async function runR2rRetarget(
       retarget_fps: validFps(request.retargetFps),
       ...(request.backend === "frax" && request.fraxProfile !== undefined
         ? { frax_profile: request.fraxProfile }
+        : {}),
+      ...(request.backend === "frax" && request.fraxContactMode !== undefined
+        ? { frax_contact_mode: request.fraxContactMode }
         : {}),
       ...(request.backend === "frax" && request.useRefinedObjectPoses
         ? { use_refined_object_poses: true }

@@ -51,9 +51,10 @@ interface ReferenceCheck {
 const initialSettings: CommonBatchSettingsValue = {
   backend: "newton",
   fraxProfile: "emr",
+  fraxContactMode: "",
   handRetargetMode: "",
   useRefinedObjectPoses: true,
-  windowRepair: true,
+  windowRepair: false,
   format: "pkl",
   csvHeader: true,
   retargetFps: "",
@@ -316,6 +317,9 @@ export function HumanBatchView({
           ...(settings.backend === "frax"
             ? {
                 ...(settings.fraxProfile ? { frax_profile: settings.fraxProfile } : {}),
+                ...(settings.fraxContactMode
+                  ? { frax_contact_mode: settings.fraxContactMode }
+                  : {}),
                 ...(settings.handRetargetMode
                   ? { hand_retarget_mode: settings.handRetargetMode }
                   : {}),

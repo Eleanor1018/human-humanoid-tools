@@ -15,7 +15,9 @@ import re
 import shlex
 import subprocess
 import sys
+import unicodedata
 import zipfile
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -63,13 +65,27 @@ _ERR = "red"
 _OK = "green"
 _MAX_WIDTH = 104
 
-_NPZ_OBJECT_ARCHIVE_MEMBERS: frozenset[str] = frozenset(
+_UNIFIED_NPZ_REQUIRED_KEYS: frozenset[str] = frozenset(
     {
-        "objects_names.npy",
-        "objects_positions.npy",
-        "objects_mesh_paths.npy",
+        "schema_version",
+        "name",
+        "framerate",
+        "up_axis",
+        "bone_names",
+        "parent_indices",
+        "positions",
+        "quaternions",
     }
 )
+_NPZ_OBJECT_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "objects_names",
+        "objects_positions",
+        "objects_quaternions",
+        "objects_extents",
+    }
+)
+_MAX_NPZ_METADATA_MEMBER_BYTES = 256 * 1024
 
 _ADAPTER_TO_CALIBRATION: dict[str, tuple[str, str]] = {
     "xsens_mocap": ("xsens_mocap", "inferred from Xsens path"),
@@ -166,6 +182,7 @@ class LaunchSpec:
     warnings: list[str]
     argv: list[str]
     command_preview: str
+    ambiguous_overwrite: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable dictionary representation."""
@@ -286,6 +303,136 @@ def _available_calibrations_for_preset(preset: RobotPreset) -> dict[str, Path]:
     return found
 
 
+@dataclass(frozen=True)
+class _NpzProbe:
+    """Result of lightweight, pickle-free inspection of an NPZ motion file."""
+
+    has_scene: bool
+    motion_name: str | None
+    name_uncertain: bool
+
+
+@dataclass(frozen=True)
+class _OutputResolution:
+    """Resolved CLI output target, exact overwrites, and collision warnings."""
+
+    output_path: Path
+    output_kind: Literal["file", "directory"]
+    output_format: OutputFormat
+    overwrite_targets: list[str]
+    ambiguous_overwrite: bool
+    warnings: list[str]
+
+
+def _npz_member_within_limit(archive: Any, key: str) -> bool:
+    """Check expanded NPZ member size before NumPy materializes it."""
+    try:
+        info = archive.zip.getinfo(f"{key}.npy")
+    except (AttributeError, KeyError):
+        return False
+    return int(info.file_size) <= _MAX_NPZ_METADATA_MEMBER_BYTES
+
+
+def _read_npz_strings(archive: Any, key: str, *, scalar: bool = False) -> list[str] | None:
+    """Read bounded, pickle-free string scalar or 1-D array from an open NPZ archive."""
+    import numpy as np
+
+    if key not in archive.files or not _npz_member_within_limit(archive, key):
+        return None
+    try:
+        arr = np.asarray(archive[key])
+    except (OSError, ValueError, EOFError, KeyError, TypeError, zipfile.BadZipFile, zlib.error):
+        return None
+    if arr.dtype.kind not in ("U", "S") or (arr.size != 1 if scalar else arr.ndim != 1):
+        return None
+    try:
+        return [
+            raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            for raw in arr.reshape(-1).tolist()
+        ]
+    except UnicodeDecodeError:
+        return None
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _probe_npz(path: Path) -> _NpzProbe:
+    """Inspect a motion NPZ pickle-free using ``hhtools.io.npz.load_npz`` rules."""
+    import numpy as np
+
+    from hhtools.io.npz import (
+        is_terrain_object_entry,
+        npz_terrain_sidecar_candidates,
+        resolve_npz_mesh_paths,
+    )
+
+    try:
+        if not zipfile.is_zipfile(path):
+            return _NpzProbe(has_scene=False, motion_name=None, name_uncertain=True)
+        with np.load(path, allow_pickle=False) as archive:
+            keys = set(archive.files)
+            schema_vals = _read_npz_strings(archive, "schema_version", scalar=True)
+            is_unified = (
+                _UNIFIED_NPZ_REQUIRED_KEYS.issubset(keys)
+                and schema_vals is not None
+                and schema_vals[0] == "1"
+            )
+            if not is_unified:
+                # Non-unified NPZ inputs fall back to AmassAdapter (no scene, uses src.stem).
+                # Unrecognized archives carrying a "name" member remain uncertain.
+                is_amass = "poses" in keys or {"pose_body", "trans"}.issubset(keys)
+                uncertain = "name" in keys and not is_amass
+                return _NpzProbe(has_scene=False, motion_name=None, name_uncertain=uncertain)
+
+            name_vals = _read_npz_strings(archive, "name", scalar=True)
+            embedded_name = name_vals[0] if name_vals is not None else None
+            has_scene = False
+
+            sidecars = (
+                npz_terrain_sidecar_candidates(path, embedded_name)
+                if embedded_name
+                else [path.with_suffix(".pkl")]
+            )
+            if any(cand != path and _safe_is_file(cand) for cand in sidecars):
+                has_scene = True
+
+            if not has_scene and _NPZ_OBJECT_REQUIRED_KEYS.issubset(keys):
+                obj_names = _read_npz_strings(archive, "objects_names")
+                if obj_names:
+                    raw_meshes = (
+                        _read_npz_strings(archive, "objects_mesh_paths")
+                        if "objects_mesh_paths" in keys
+                        else [""] * len(obj_names)
+                    )
+                    if raw_meshes is not None:
+                        meshes = resolve_npz_mesh_paths(raw_meshes, path.parent)
+                        first_terrain_seen = False
+                        for idx, obj_name in enumerate(obj_names):
+                            mesh = meshes[idx] if idx < len(meshes) else ""
+                            if is_terrain_object_entry(obj_name, mesh):
+                                if not first_terrain_seen:
+                                    first_terrain_seen = True
+                                    if _safe_is_file(Path(mesh)):
+                                        has_scene = True
+                                        break
+                            else:
+                                has_scene = True
+                                break
+
+            return _NpzProbe(
+                has_scene=has_scene,
+                motion_name=embedded_name,
+                name_uncertain=name_vals is None,
+            )
+    except (OSError, ValueError, EOFError, KeyError, TypeError, zipfile.BadZipFile, zlib.error):
+        return _NpzProbe(has_scene=False, motion_name=None, name_uncertain=True)
+
+
 def _detect_file_has_scene(path: Path) -> bool:
     """Lightweight, pickle-free check for terrain or interaction objects."""
     from hhtools.io.mimic_detect import is_omnicontact_capture
@@ -295,26 +442,7 @@ def _detect_file_has_scene(path: Path) -> bool:
         return is_omnicontact_capture(path)
     if suf != ".npz":
         return False
-
-    parent = path.parent
-    stem = path.stem
-    terrain_sidecars = (
-        parent / f"{stem}_terrain.obj",
-        parent / "terrain.obj",
-        parent / "terrain.pkl",
-        parent / f"{stem}.pkl",
-    )
-    if any(candidate.is_file() for candidate in terrain_sidecars):
-        return True
-
-    try:
-        if zipfile.is_zipfile(path):
-            with zipfile.ZipFile(path, "r") as zf:
-                names = set(zf.namelist())
-            return bool(_NPZ_OBJECT_ARCHIVE_MEMBERS & names)
-    except OSError:
-        return False
-    return False
+    return _probe_npz(path).has_scene
 
 
 def _detect_input_has_scene(input_path: Path, input_files: Sequence[Path]) -> bool:
@@ -508,14 +636,24 @@ def _paths_alias(first: Path, second: Path) -> bool:
     return False
 
 
+def _stem_key(stem: str) -> str:
+    """Case-folded, Unicode-normalized stem key matching CLI collision checks."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", stem).casefold())
+
+
 def _resolve_output_and_overwrites(
     output: Path,
     input_path: Path,
     input_files: Sequence[Path],
     output_format: str | None,
-) -> tuple[Path, Literal["file", "directory"], OutputFormat, list[str]]:
-    """Validate output destination, infer format, and detect overwrite targets."""
-    from hhtools.io.export_bundle import sanitize_export_stem
+) -> _OutputResolution:
+    """Validate output destination, infer format, and detect exact or ambiguous overwrites."""
+    from hhtools.cli.retarget import (
+        _collect_protected_input_files,
+        _path_aliases_any,
+        _resolve_cli_output_path,
+    )
+    from hhtools.io.export_bundle import _export_path_key, sanitize_export_stem
 
     norm_out = _normalize_user_path(str(output))
     suf = norm_out.suffix.lower()
@@ -564,44 +702,151 @@ def _resolve_output_and_overwrites(
     else:
         resolved_fmt = "csv"
 
-    protected: list[Path] = list(input_files)
-    if input_path.is_file():
-        protected.append(input_path)
+    protected_inputs = list(input_files)
+    if input_path.is_file() and input_path not in protected_inputs:
+        protected_inputs.append(input_path)
+    protected, protected_keys = _collect_protected_input_files(protected_inputs)
 
     overwrites: list[str] = []
+    warnings: list[str] = []
+    ambiguous_overwrite = False
+
     if output_kind == "file":
+        norm_out_key = _export_path_key(norm_out)
         for inp in protected:
-            if _paths_alias(norm_out, inp):
+            if _paths_alias(norm_out, inp) or norm_out_key == _export_path_key(inp):
                 raise TuiValidationError(
                     f"Output path {norm_out} aliases input motion file {inp}; "
                     "choose a different destination."
                 )
-        if norm_out.exists():
+        if norm_out.exists() or norm_out.is_symlink():
             overwrites.append(str(norm_out))
-    else:
-        for src in input_files:
-            candidate = norm_out / f"{sanitize_export_stem(src.stem)}.{resolved_fmt}"
-            for inp in protected:
-                if _paths_alias(candidate, inp):
-                    raise TuiValidationError(
-                        f"Output destination {candidate} would overwrite input file {inp}; "
-                        "choose a different output directory."
-                    )
-            if candidate.exists():
-                overwrites.append(str(candidate))
+        if overwrites:
+            warnings.append(
+                f"Execution will overwrite {len(overwrites)} existing output file(s)."
+            )
+        return _OutputResolution(
+            output_path=norm_out,
+            output_kind=output_kind,
+            output_format=resolved_fmt,
+            overwrite_targets=overwrites,
+            ambiguous_overwrite=False,
+            warnings=warnings,
+        )
 
-        # An embedded motion name or a batch name collision can change the stem
-        # during loading. A dry run must not assume that the file stem is definitive.
-        if norm_out.is_dir():
-            overwrites = sorted(
-                {
-                    str(item)
-                    for item in norm_out.iterdir()
-                    if item.suffix.lower() == f".{resolved_fmt}" and not item.is_dir()
-                }
+    # Mirror `hhtools retarget run` (`_resolve_cli_output_path`) for directory outputs.
+    used_paths: list[Path] = []
+    used_keys: set[str] = set()
+    seen_base_keys: set[str] = set()
+    duplicate_stems: list[str] = []
+    duplicate_stem_keys: set[str] = set()
+    uncertain_inputs: list[Path] = []
+
+    for src in input_files:
+        raw_stem_cand = norm_out / f"{sanitize_export_stem(src.stem)}.{resolved_fmt}"
+        if _path_aliases_any(raw_stem_cand, protected, protected_keys):
+            raise TuiValidationError(
+                f"Output destination {raw_stem_cand} would overwrite input file {src}; "
+                "choose a different output directory."
             )
 
-    return norm_out, output_kind, resolved_fmt, overwrites
+        raw_motion_name: str | None = None
+        if src.suffix.lower() == ".npz":
+            probe = _probe_npz(src)
+            if probe.name_uncertain:
+                uncertain_inputs.append(src)
+                continue
+            raw_motion_name = probe.motion_name
+
+        base_stem = sanitize_export_stem(raw_motion_name or src.stem)
+        base_key = _stem_key(base_stem)
+        if base_key in seen_base_keys and base_key not in duplicate_stem_keys:
+            duplicate_stem_keys.add(base_key)
+            duplicate_stems.append(base_stem)
+        seen_base_keys.add(base_key)
+        try:
+            out_path = _resolve_cli_output_path(
+                norm_out,
+                src,
+                raw_motion_name,
+                resolved_fmt,
+                output_is_file=False,
+                input_paths=protected,
+                input_keys=protected_keys,
+                used_destinations=used_keys,
+                used_paths=used_paths,
+            )
+        except (typer.BadParameter, IsADirectoryError) as exc:
+            raise TuiValidationError(str(exc)) from exc
+        if _stem_key(out_path.stem) != base_key and base_key not in duplicate_stem_keys:
+            duplicate_stem_keys.add(base_key)
+            duplicate_stems.append(base_stem)
+        if out_path.exists() or out_path.is_symlink():
+            overwrites.append(str(out_path))
+
+    overwrites = sorted(set(overwrites))
+    if overwrites:
+        warnings.append(
+            f"Execution will overwrite {len(overwrites)} existing output file(s)."
+        )
+
+    existing_same_ext: list[Path] = []
+    if (uncertain_inputs or duplicate_stems) and norm_out.is_dir():
+        try:
+            existing_same_ext = sorted(
+                item
+                for item in norm_out.iterdir()
+                if item.suffix.lower() == f".{resolved_fmt}" and not item.is_dir()
+            )
+        except OSError:
+            existing_same_ext = []
+
+    if uncertain_inputs and existing_same_ext:
+        ambiguous_overwrite = True
+        sample = ", ".join(p.name for p in uncertain_inputs[:3])
+        if len(uncertain_inputs) > 3:
+            sample += ", ..."
+        warnings.append(
+            f"Ambiguous directory collision: could not determine embedded motion name for "
+            f"{sample}; {len(existing_same_ext)} existing .{resolved_fmt} file(s) in "
+            f"{norm_out} may be overwritten."
+        )
+
+    if duplicate_stems:
+        dup_desc = ", ".join(repr(stem) for stem in duplicate_stems[:3])
+        if len(duplicate_stems) > 3:
+            dup_desc += ", ..."
+        overwrite_paths = [Path(item) for item in overwrites]
+        extra_matching = [
+            item
+            for item in existing_same_ext
+            if not any(_paths_alias(item, target) for target in overwrite_paths)
+            and any(
+                _stem_key(item.stem) == dk or _stem_key(item.stem).startswith(f"{dk}_")
+                for dk in duplicate_stem_keys
+            )
+        ]
+        if extra_matching:
+            ambiguous_overwrite = True
+            warnings.append(
+                f"Ambiguous directory collision: duplicate export stem(s) ({dup_desc}) "
+                f"trigger CLI disambiguation and {len(extra_matching)} matching existing "
+                f".{resolved_fmt} file(s) in {norm_out} may be overwritten."
+            )
+        else:
+            warnings.append(
+                f"Duplicate export stem(s) ({dup_desc}) detected; `hhtools retarget run` "
+                "will disambiguate colliding output filenames."
+            )
+
+    return _OutputResolution(
+        output_path=norm_out,
+        output_kind=output_kind,
+        output_format=resolved_fmt,
+        overwrite_targets=overwrites,
+        ambiguous_overwrite=ambiguous_overwrite,
+        warnings=warnings,
+    )
 
 
 def _frax_settings(
@@ -609,6 +854,8 @@ def _frax_settings(
     profile: str | None,
     contact: str | None,
     window: bool | None,
+    *,
+    scene: bool = False,
 ) -> tuple[FraxProfile, FraxContactMode, bool]:
     """Use the same lightweight robot configuration as preflight and the solver."""
     from hhtools.retarget.frax_backend.config import frax_config_for_preset
@@ -621,7 +868,7 @@ def _frax_settings(
     if window is not None:
         overrides["window_repair"] = window
     try:
-        cfg = frax_config_for_preset(preset, **overrides)
+        cfg = frax_config_for_preset(preset, scene=scene, **overrides)
     except (TypeError, ValueError) as exc:
         raise TuiValidationError(str(exc)) from exc
     return cfg.profile, cfg.contact_mode, cfg.window_repair
@@ -667,7 +914,7 @@ def build_launch_spec(
     )
 
     resolved_profile, resolved_contact, resolved_window_repair = _frax_settings(
-        preset, frax_profile, frax_contact_mode, window_repair
+        preset, frax_profile, frax_contact_mode, window_repair, scene=effective_mode == "scene"
     )
     if resolved_contact == "hierarchical" and effective_mode == "scene":
         raise TuiValidationError(
@@ -708,16 +955,13 @@ def build_launch_spec(
             f"-r {resolved_cal_ref}` before executing."
         )
 
-    norm_out, output_kind, resolved_fmt, overwrite_targets = _resolve_output_and_overwrites(
+    out_res = _resolve_output_and_overwrites(
         output_path,
         norm_input,
         input_files,
         output_format,
     )
-    if overwrite_targets:
-        warnings.append(
-            f"Execution will overwrite {len(overwrite_targets)} existing output file(s)."
-        )
+    warnings.extend(out_res.warnings)
 
     argv: list[str] = [
         sys.executable,
@@ -729,7 +973,7 @@ def build_launch_spec(
         "--robot",
         preset.name,
         "--output",
-        str(norm_out),
+        str(out_res.output_path),
         "--calibration-reference",
         resolved_cal_ref,
         "--backend",
@@ -741,7 +985,7 @@ def build_launch_spec(
         "--window-repair" if resolved_window_repair else "--no-window-repair",
     ]
     if output_format is not None:
-        argv.extend(["--format", resolved_fmt])
+        argv.extend(["--format", out_res.output_format])
     if limit_frames is not None:
         argv.extend(["--limit-frames", str(limit_frames)])
     if human_height is not None:
@@ -762,9 +1006,9 @@ def build_launch_spec(
         calibration_source=cal_source,
         calibration_found=cal_path is not None,
         calibration_path=str(cal_path) if cal_path is not None else None,
-        output_path=str(norm_out),
-        output_kind=output_kind,
-        output_format=resolved_fmt,
+        output_path=str(out_res.output_path),
+        output_kind=out_res.output_kind,
+        output_format=out_res.output_format,
         motion_mode=resolved_mode,
         detected_scene=detected_scene,
         effective_mode=effective_mode,
@@ -774,11 +1018,12 @@ def build_launch_spec(
         window_repair=resolved_window_repair,
         limit_frames=limit_frames,
         human_height=human_height,
-        will_overwrite=bool(overwrite_targets),
-        overwrite_targets=overwrite_targets,
+        will_overwrite=bool(out_res.overwrite_targets),
+        overwrite_targets=out_res.overwrite_targets,
         warnings=warnings,
         argv=argv,
         command_preview=shlex.join(argv),
+        ambiguous_overwrite=out_res.ambiguous_overwrite,
     )
 
 
@@ -882,6 +1127,8 @@ def render_launch_summary(console: Console, spec: LaunchSpec) -> None:
     ]
     if spec.will_overwrite:
         out_parts.append(("  [OVERWRITE]", f"bold {_WARN}"))
+    elif spec.ambiguous_overwrite:
+        out_parts.append(("  [POSSIBLE OVERWRITE]", f"bold {_WARN}"))
     table.add_row("Output", Text.assemble(*out_parts))
 
     mode_desc = (
@@ -1134,7 +1381,7 @@ def _prompt_output(
         )
         try:
             candidate = _normalize_user_path(raw, strip_quotes=True)
-            norm_out, _, _, overwrites = _resolve_output_and_overwrites(
+            resolved = _resolve_output_and_overwrites(
                 candidate,
                 input_path,
                 input_files,
@@ -1143,15 +1390,23 @@ def _prompt_output(
         except TuiValidationError as err:
             console.print(Text(str(err), style=_ERR))
             continue
-        if overwrites:
+        if resolved.overwrite_targets:
             console.print(
                 Text(
-                    f"  Note: {len(overwrites)} existing file(s) will require overwrite "
-                    "confirmation before execution.",
+                    f"  Note: {len(resolved.overwrite_targets)} existing file(s) will require "
+                    "overwrite confirmation before execution.",
                     style=_WARN,
                 )
             )
-        return norm_out
+        if resolved.ambiguous_overwrite:
+            console.print(
+                Text(
+                    "  Note: ambiguous directory collision detected; overwrite confirmation "
+                    "will be required before execution.",
+                    style=_WARN,
+                )
+            )
+        return resolved.output_path
 
 
 def _prompt_motion_mode(
@@ -1578,13 +1833,29 @@ def _run_interactive(
             _run_revise(console, draft, presets, cal_map, pinned)
             continue
 
-        if spec.will_overwrite:
-            console.print(
-                Text("Existing output file(s) may be overwritten:", style=f"bold {_WARN}")
+        if spec.will_overwrite or spec.ambiguous_overwrite:
+            if spec.will_overwrite:
+                console.print(
+                    Text("Existing output file(s) will be overwritten:", style=f"bold {_WARN}")
+                )
+                for target in spec.overwrite_targets:
+                    console.print(Text(f"  - {target}", style=_WARN))
+            if spec.ambiguous_overwrite:
+                console.print(
+                    Text(
+                        "Output directory may have an ambiguous filename collision:",
+                        style=f"bold {_WARN}",
+                    )
+                )
+                for item in spec.warnings:
+                    if item.startswith("Ambiguous directory collision:"):
+                        console.print(Text(f"  - {item}", style=_WARN))
+            prompt_label = (
+                "Confirm overwrite before execution"
+                if spec.will_overwrite
+                else "Confirm possible directory overwrite before execution"
             )
-            for target in spec.overwrite_targets:
-                console.print(Text(f"  - {target}", style=_WARN))
-            if not _ask_yes_no(console, "Confirm overwrite before execution", default=False):
+            if not _ask_yes_no(console, prompt_label, default=False):
                 console.print(Text("Overwrite declined. No command was executed.", style=_WARN))
                 return 1
 

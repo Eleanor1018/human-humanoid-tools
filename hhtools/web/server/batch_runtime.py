@@ -230,6 +230,7 @@ def _run_batch_entries_sequential(
     total_override: int | None = None,
     solver_log: list[dict] | None = None,
     frax_profile: str | None = None,
+    frax_contact_mode: str | None = None,
     use_refined_object_poses: bool = False,
     hand_retarget_mode: str | None = None,
     window_repair: bool = False,
@@ -298,6 +299,9 @@ def _run_batch_entries_sequential(
         entry_dict["has_scene"] = entry_has_scene
         entry_backend = backend or default_backend_for_motion(entry_has_scene)
         try:
+            contact_kwargs: dict[str, str] = {}
+            if entry_backend == "frax" and frax_contact_mode is not None:
+                contact_kwargs["frax_contact_mode"] = frax_contact_mode
             ret = _retarget_single(
                 model,
                 robot_name,
@@ -313,6 +317,7 @@ def _run_batch_entries_sequential(
                 frax_profile=frax_profile if entry_backend == "frax" else None,
                 hand_retarget_mode=hand_retarget_mode if entry_backend == "frax" else None,
                 window_repair=window_repair if entry_backend == "frax" else None,
+                **contact_kwargs,
             )
         except Exception as err:  # noqa: BLE001
             failure_log = _record_batch_failure(

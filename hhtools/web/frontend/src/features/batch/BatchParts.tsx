@@ -1,5 +1,6 @@
 import { useRef, type ChangeEvent, type ReactNode } from "react";
 
+import { FraxContactField, type FraxContactMode } from "@/components/FraxContactField";
 import { Field, fieldClass } from "@/components/Field";
 import { ImportDropzone } from "@/components/ImportDropzone";
 import { SearchField } from "@/components/SearchField";
@@ -304,6 +305,7 @@ export function LibraryPicker({
 export interface CommonBatchSettingsValue {
   backend: BatchBackend;
   fraxProfile: "" | BatchFraxProfile;
+  fraxContactMode: "" | FraxContactMode;
   handRetargetMode?: "" | BatchHandRetargetMode;
   useRefinedObjectPoses: boolean;
   windowRepair: boolean;
@@ -377,6 +379,7 @@ export function CommonBatchSettings({
               onChange={(event) =>
                 onChange({
                   fraxProfile: event.currentTarget.value as "" | BatchFraxProfile,
+                  fraxContactMode: "",
                 })
               }
             >
@@ -394,6 +397,12 @@ export function CommonBatchSettings({
               </option>
             </select>
           </Field>
+          <FraxContactField
+            value={value.fraxContactMode}
+            legacy={value.fraxProfile === "legacy"}
+            onChange={(fraxContactMode) => onChange({ fraxContactMode })}
+            disabled={disabled}
+          />
           <label className="flex min-h-7 items-center gap-2 text-xs text-foreground">
             <input
               className="size-3.5 accent-primary"

@@ -444,14 +444,25 @@ def test_motion_without_terrain_uses_the_flat_floor(toy, calibration, base_motio
     assert np.isfinite(result.joint_q).all()
 
 
-def test_second_run_of_the_same_shapes_does_not_recompile(toy, calibration, base_motion) -> None:
+@pytest.mark.parametrize(("profile", "contact"), [("legacy", "off"), ("emr", "support")])
+def test_second_run_of_the_same_shapes_does_not_recompile(
+    toy, calibration, base_motion, profile, contact
+) -> None:
     motion = _walk(base_motion, frames=20)
-    pipe = _pipeline(toy, motion, calibration)
+    scene = FraxSceneConfig.from_profile(profile)
+    pipe = FraxScenePipeline.from_calibration(toy, motion, calibration, scene_config=scene)
+    assert (pipe.frax_config.profile, pipe.frax_config.contact_mode) == (profile, contact)
     pipe.run(motion)
     again = pipe.run(_walk(base_motion, frames=25, step=0.015))  # same padded bucket
     assert again.meta["frax"]["compile_s"] == 0
     assert again.joint_q.shape[0] == 25
-    other = _pipeline(toy, motion, calibration, frax=frax_config_for_preset(toy.preset))
+    # An explicit legacy scene and the current preset default require different
+    # collision models. Only equivalent policies should share a compiled solver.
+    explicit = frax_config_for_preset(toy.preset, default_profile=profile, scene=True)
+    assert explicit == pipe.frax_config
+    other = FraxScenePipeline.from_calibration(
+        toy, motion, calibration, frax_config=explicit, scene_config=scene
+    )
     assert other.run(motion).meta["frax"]["compile_s"] == 0
 
 

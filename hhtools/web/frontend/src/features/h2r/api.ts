@@ -1,3 +1,4 @@
+import type { FraxContactMode } from "@/components/FraxContactField";
 import {
   requestJson,
   waitForJob,
@@ -111,6 +112,7 @@ export interface RetargetRequest {
   readonly backend: "newton" | "interaction_mesh" | "frax";
   readonly retarget_fps?: number;
   readonly frax_profile?: FraxProfile;
+  readonly frax_contact_mode?: FraxContactMode;
   readonly use_refined_object_poses?: boolean;
   readonly hand_retarget_mode?: HandRetargetMode;
   readonly window_repair?: boolean;
@@ -265,6 +267,9 @@ export async function retarget(
   if (body.retarget_fps !== undefined) payload.retarget_fps = body.retarget_fps;
   if (body.backend === "frax" && body.frax_profile !== undefined) {
     payload.frax_profile = body.frax_profile;
+  }
+  if (body.backend === "frax" && body.frax_contact_mode !== undefined) {
+    payload.frax_contact_mode = body.frax_contact_mode;
   }
   if (body.backend === "frax" && body.use_refined_object_poses) {
     payload.use_refined_object_poses = true;

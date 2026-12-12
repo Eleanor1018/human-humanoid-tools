@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { FraxContactField, type FraxContactMode } from "@/components/FraxContactField";
 import { Field, fieldClass } from "@/components/Field";
 import { CalibrationEditor } from "@/components/CalibrationEditor";
 import { AssetImportButton } from "@/components/AssetImportButton";
@@ -223,9 +224,11 @@ export function RobotToRobotView({
   );
   const [backendTouched, setBackendTouched] = useState(false);
   const [fraxProfile, setFraxProfile] = useState<"" | R2rFraxProfile>("emr");
+  const [contact, setContact] = useState<"" | FraxContactMode>("");
   const [useRefinedObjectPoses, setUseRefinedObjectPoses] = useState(true);
-  const [windowRepair, setWindowRepair] = useState(true);
+  const [windowRepair, setWindowRepair] = useState(false);
   const hasObjects = Boolean(sourceResult?.scaled_scene?.objects?.length);
+  const fraxContactMode = Boolean(sourceResult?.has_scene) && contact === "hierarchical" ? "" : contact;
   const fraxAvailable = useFraxAvailable();
   useDefaultIkBackend(backend, setBackend, fraxAvailable, backendTouched);
   const [calibrated, setCalibrated] = useState(false);
@@ -796,6 +799,7 @@ export function RobotToRobotView({
           backend,
           retargetFps: positiveNumber(retargetFps),
           ...(backend === "frax" && fraxProfile ? { fraxProfile } : {}),
+          ...(backend === "frax" && fraxContactMode ? { fraxContactMode } : {}),
           ...(backend === "frax" &&
           fraxProfile !== "legacy" &&
           hasObjects &&
@@ -1134,6 +1138,7 @@ export function RobotToRobotView({
                     disabled={busy !== null || calibration !== null}
                     onChange={(event) => {
                       setFraxProfile(event.currentTarget.value as "" | R2rFraxProfile);
+                      setContact("");
                       clearRetargetResult();
                     }}
                   >
@@ -1151,6 +1156,16 @@ export function RobotToRobotView({
                     </option>
                   </select>
                 </Field>
+                <FraxContactField
+                  value={fraxContactMode}
+                  legacy={fraxProfile === "legacy"}
+                  scene={Boolean(sourceResult?.has_scene)}
+                  disabled={busy !== null || calibration !== null}
+                  onChange={(mode) => {
+                    setContact(mode);
+                    clearRetargetResult();
+                  }}
+                />
                 {!sourceResult?.has_scene && (
                   <label className="flex min-h-7 items-center gap-2 text-xs text-foreground">
                     <input

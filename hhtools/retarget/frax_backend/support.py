@@ -52,6 +52,9 @@ DEFAULT_TANGENT_SPEED_MPS: float = 0.01
 DEFAULT_GAIN_DT_CAP: float = 0.8
 DEFAULT_MAX_APPROACH_SPEED_MPS: float = 0.6
 DEFAULT_RELEASE_SPEED_MPS: float = 0.25
+# Limit the release allowance to the near-floor region. Beyond it a weak
+# stance should still command approach, independent of the substep count.
+_NORMAL_RELEASE_HEIGHT_M: float = 0.015
 #: Default representative-point height sharpness (m) and safe heel/toe bias.
 DEFAULT_HEIGHT_SIGMA_M: float = 0.001
 DEFAULT_DIR_BIAS: float = 5.0
@@ -150,8 +153,8 @@ class SupportContactConstraint(InequalityConstraint):
       (derived from reach-attenuated ``ref[contact_key]`` and support mode).
     * Last ``F`` rows (normal, grouped together at the end):
       ``J_z v <= gain * (band - gap)`` (with bounded approach speed and ``dt``
-      stability cap), modulated smoothly by normal confidence ``w_norm``
-      (derived from reach-independent ``ref[plant_key]`` and support mode).
+      stability cap), with approach request and L1 penalty scaled by normal confidence ``w_norm``
+      (derived from ``ref[plant_key]`` and support mode).
 
     Missing reference fields (such as during frame-0 initialization) or
     ``SUPPORT_MODE_SWING`` yield strictly inert rows (zero Jacobian, positive
@@ -180,6 +183,7 @@ class SupportContactConstraint(InequalityConstraint):
         normal_penalty: float = DEFAULT_NORMAL_PENALTY,
         tangent_penalty: float = DEFAULT_TANGENT_PENALTY,
         dt: float | None = None,
+        steps_per_frame: int = 1,
         gain_dt_cap: float = DEFAULT_GAIN_DT_CAP,
         max_approach_speed: float | None = DEFAULT_MAX_APPROACH_SPEED_MPS,
         release_speed: float = DEFAULT_RELEASE_SPEED_MPS,
@@ -276,6 +280,9 @@ class SupportContactConstraint(InequalityConstraint):
 
         self.gain = _validate_float("gain", gain)
         self.floor_z = _validate_float("floor_z", floor_z, allow_zero=True, allow_neg=True)
+        if not isinstance(steps_per_frame, (int, np.integer)) or steps_per_frame < 1:
+            raise ValueError("steps_per_frame must be a positive integer")
+        self.steps_per_frame = int(steps_per_frame)
         self.scale_sq = _validate_float("scale_sq", scale_sq)
         self.band = _validate_float("band", band, allow_zero=True)
         self.tangent_speed = _validate_float("tangent_speed", tangent_speed, allow_zero=True)
@@ -517,23 +524,33 @@ class SupportContactConstraint(InequalityConstraint):
         gap, jac, w_norm, w_tan = self.selected_with_fk(joint_tfs, jv, jw, ref)
         eff_gain = self._effective_gain(ref, dtype)
         one = jnp.asarray(1.0, dtype=dtype)
-        rel_v = jnp.asarray(self.release_speed, dtype=dtype)
+        # Semantic B integrates each relinearization for a full frame dt.
+        # Divide physical speeds, keeping the gap feedback gain per iteration.
+        k = self.steps_per_frame
+        rel_v = jnp.asarray(self.release_speed / k, dtype=dtype)
 
         # First 4 * F rows: per-foot tangential speed bounds (+Jx, +Jy, -Jx, -Jy).
         j_xy = jac[:, :2, :]
         raw_tan = jnp.concatenate([j_xy, -j_xy], axis=1)
         g_tan = (w_tan[:, None, None] * raw_tan).reshape(self.num_tangent_rows, -1)
-        h_tan_f = jnp.asarray(self.tangent_speed, dtype=dtype) + (one - w_tan) * rel_v
-        h_tan = jnp.repeat(h_tan_f, 4)
+        h_tan_f = jnp.asarray(self.tangent_speed / k, dtype=dtype) + (one - w_tan) * rel_v
+        # Scale both sides so the effective bound stays finite near release.
+        # A zero-confidence row must remain strictly feasible for hard solvers.
+        h_tan = jnp.repeat(jnp.where(w_tan > 0.0, w_tan * h_tan_f, rel_v), 4)
 
         # Last F rows (grouped): per-foot normal upper-gap bound Jz v <= gain * (band - gap).
         r_raw = eff_gain * (jnp.asarray(self.band, dtype=dtype) - gap)
         if self.max_approach_speed is not None:
-            r_active = jnp.maximum(r_raw, jnp.asarray(-self.max_approach_speed, dtype=dtype))
+            r_active = jnp.maximum(r_raw, jnp.asarray(-self.max_approach_speed / k, dtype=dtype))
         else:
             r_active = r_raw
         g_norm = w_norm[:, None] * jac[:, 2, :]
-        h_norm = w_norm * r_active + (one - w_norm) * rel_v
+        # Scale the entire RHS with confidence to keep the effective bound
+        # finite. Near the floor, let a fading stance lift off progressively
+        # instead of pinning it until the first zero-confidence frame.
+        near_floor = jnp.clip(one - gap / _NORMAL_RELEASE_HEIGHT_M, 0.0, one)
+        request = w_norm * r_active + (one - w_norm) * near_floor * rel_v
+        h_norm = jnp.where(w_norm > 0.0, w_norm * request, rel_v)
 
         return jnp.concatenate([g_tan, g_norm], axis=0), jnp.concatenate([h_tan, h_norm], axis=0)
 

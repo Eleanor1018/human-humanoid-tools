@@ -970,18 +970,29 @@ def test_none_semantics_for_robot_self_and_empty_source_contacts(mini_biped):
 def test_same_material_point_slide_translation_rolling(mini_biped):
     fps = 30.0
 
-    # 1. Pure translation masked by source contact at t (ignores fast swing steps after t=3).
+    # 1. Pure translation masked by both source stance endpoints (t and t+1):
+    # lift-off step 3->4 (contact[3]=True, contact[4]=False) is excluded.
     n = 8
     contact = np.zeros((n, 2), dtype=bool)
-    contact[:4, :] = True  # steps 0->1, 1->2, 2->3, 3->4 are masked in
+    contact[:4, :] = True  # only stance pairs 0->1, 1->2, 2->3 are included
     q_slide = _standing_joint_q(n, root_z=0.44)
-    q_slide[:5, 0] = np.arange(5, dtype=np.float64) * 0.02  # 20 mm/frame
-    q_slide[5:, 0] = q_slide[4, 0] + np.arange(1, 4, dtype=np.float64) * 0.20  # 200 mm/frame swing
+    q_slide[:4, 0] = np.arange(4, dtype=np.float64) * 0.02  # 20 mm/frame in stance
+    # 200 mm/frame starting right at lift-off (3->4) through swing.
+    q_slide[4:, 0] = q_slide[3, 0] + np.arange(1, 5, dtype=np.float64) * 0.20
     res_slide = evaluate_retargeted_motion(
         mini_biped, _wrap(q_slide, fps=fps), source_contact=contact
     )
     assert res_slide.same_point_slide_mm == pytest.approx(20.0, abs=0.1)
     assert res_slide.same_point_slide_mps == pytest.approx(0.6, abs=1e-3)
+
+    # Isolated single-frame stance has no (t, t+1) stance pair -> None.
+    single_contact = np.zeros((n, 2), dtype=bool)
+    single_contact[2, :] = True
+    res_single = evaluate_retargeted_motion(
+        mini_biped, _wrap(q_slide, fps=fps), source_contact=single_contact
+    )
+    assert res_single.same_point_slide_mm is None
+    assert res_single.same_point_slide_mps is None
 
     q_float_slide = q_slide.copy()
     q_float_slide[:, 2] = 0.49  # 50 mm float
@@ -1006,3 +1017,171 @@ def test_same_material_point_slide_translation_rolling(mini_biped):
     assert res_roll.same_point_slide_mm == pytest.approx(0.0, abs=1e-3)
     assert res_roll.same_point_slide_mps == pytest.approx(0.0, abs=1e-3)
     assert res_roll.foot_slide_mm == pytest.approx(100.0, abs=0.5)
+
+
+def test_same_material_point_slide_primitive_soles_with_rotation(tmp_path: Path):
+    """Primitive soles (sphere, cylinder, capsule) transport the true lowest point at t to t+1."""
+    from hhtools.robot.base import RobotPreset
+    from hhtools.robot.loader import load_robot
+
+    fps = 30.0
+    both_stance = np.ones((2, 2), dtype=bool)
+    dofs = ("left_ankle_pitch", "right_ankle_pitch")
+
+    def _load_prim_biped(name: str, foot_collision_xml: str):
+        feet_xml = "".join(
+            f'<link name="{s}_foot_link"><inertial><origin xyz="0 0 -0.02"/><mass value="1.0"/>'
+            '<inertia ixx="0.005" ixy="0" ixz="0" iyy="0.005" iyz="0" izz="0.005"/></inertial>'
+            f"<collision>{foot_collision_xml}</collision></link>"
+            f'<joint name="{s}_ankle_pitch" type="revolute">'
+            f'<parent link="pelvis"/><child link="{s}_foot_link"/>'
+            f'<origin xyz="0 {y} -0.32"/><axis xyz="0 1 0"/>'
+            '<limit lower="-1.5" upper="1.5" effort="30" velocity="10"/></joint>'
+            for s, y in (("left", "0.10"), ("right", "-0.10"))
+        )
+        urdf_path = tmp_path / f"{name}.urdf"
+        urdf_path.write_text(
+            f'<?xml version="1.0"?><robot name="{name}">'
+            '<link name="pelvis"><inertial><origin xyz="0 0 0"/><mass value="5.0"/>'
+            '<inertia ixx="0.05" ixy="0" ixz="0" iyy="0.05" iyz="0" izz="0.05"/></inertial>'
+            '<collision><origin xyz="0 0 0"/><geometry><box size="0.16 0.24 0.16"/></geometry>'
+            f"</collision></link>{feet_xml}</robot>",
+            encoding="utf-8",
+        )
+        feet = {"left_contact_link": "left_foot_link", "right_contact_link": "right_foot_link"}
+        return load_robot(
+            RobotPreset(
+                name=name, display_name=name, root_dir=tmp_path, urdf_path=urdf_path,
+                dof_order=list(dofs), ik_map={"hips": "pelvis"}, feet=feet,
+            )
+        )
+
+    def _eval(rob, root_z: float, th0: float, th1: float, dx1: float = 0.0) -> EMREvalResult:
+        q = np.zeros((2, 9), dtype=np.float32)
+        q[:, 2], q[:, 6], q[1, 0], q[0, 7:9], q[1, 7:9] = root_z, 1.0, dx1, th0, th1
+        rm = RetargetedMotion(name="prim_clip", joint_q=q, sample_rate=fps, dof_names=dofs)
+        return evaluate_retargeted_motion(rob, rm, source_contact=both_stance)
+
+    def _has_geom(rob, gtype: int) -> bool:
+        m = rob.mujoco_model
+        return m is not None and any(int(t) == int(gtype) for t in m.geom_type)
+
+    # 1. Sphere sole (r=0.05 m centered at foot origin): spinning in place around +Y leaves
+    # center fixed (0 mm) while the frame-t bottom surface point slips by r * sin(0.2).
+    sph_xml = '<origin xyz="0 0 0"/><geometry><sphere radius="0.05"/></geometry>'
+    rob_sph = _load_prim_biped("sph", sph_xml)
+    spin_mm = 50.0 * math.sin(0.2)
+    res_sph = _eval(rob_sph, 0.37, 0.0, 0.2)
+    assert _has_geom(rob_sph, mujoco.mjtGeom.mjGEOM_SPHERE)
+    assert res_sph.foot_slide_mm == pytest.approx(0.0, abs=1e-4)
+    assert res_sph.same_point_slide_mm == pytest.approx(spin_mm, abs=1e-2)
+    assert res_sph.same_point_slide_mps == pytest.approx(spin_mm * 1e-3 * fps, abs=1e-3)
+    res_roll = _eval(rob_sph, 0.37, 0.0, 0.2, dx1=0.05 * math.sin(0.2))
+    assert res_roll.same_point_slide_mm == pytest.approx(0.0, abs=1e-2)
+    assert res_roll.foot_slide_mm == pytest.approx(spin_mm, abs=0.05)
+
+    # 2. Cylinder sole with local offset (0.03, 0, -0.02) and local rotation rpy=(0, pi/2, 0)
+    # so cylinder axis lies along body +X (r=0.04, half_len=0.08): rim q_body=(-0.05, 0, -0.06).
+    rob_cyl = _load_prim_biped(
+        "cyl",
+        f'<origin xyz="0.03 0 -0.02" rpy="0 {math.pi / 2:.16f} 0"/>'
+        '<geometry><cylinder radius="0.04" length="0.16"/></geometry>',
+    )
+    c2, s2, c3, s3 = math.cos(0.2), math.sin(0.2), math.cos(0.3), math.sin(0.3)
+    dx_cyl = (-0.05 * c2 - 0.06 * s2) - (-0.05 * c3 + 0.06 * s3)
+    res_cyl = _eval(rob_cyl, 0.40, -0.3, 0.2)
+    assert _has_geom(rob_cyl, mujoco.mjtGeom.mjGEOM_CYLINDER)
+    assert res_cyl.same_point_slide_mm == pytest.approx(abs(dx_cyl) * 1e3, abs=1e-2)
+    assert res_cyl.same_point_slide_mps == pytest.approx(abs(dx_cyl) * fps, abs=1e-3)
+
+    # 3. Capsule sole (mjGEOM_CAPSULE) with same local offset + local +pi/2 Y rotation:
+    # hemispherical endcap shifts lowest point straight down by r in world Z at t=0.
+    s = math.sqrt(0.5)
+    cap_feet = "".join(
+        f'<body name="{side}_foot_link" pos="0 {y} -0.32">'
+        f'<joint name="{side}_ankle_pitch" type="hinge" axis="0 1 0"/>'
+        '<inertial pos="0 0 -0.02" mass="1.0" diaginertia="0.005 0.005 0.005"/>'
+        f'<geom type="capsule" pos="0.03 0 -0.02" quat="{s:.16f} 0 {s:.16f} 0" size="0.04 0.08"/>'
+        "</body>"
+        for side, y in (("left", "0.10"), ("right", "-0.10"))
+    )
+    rob_sph.mujoco_model = mujoco.MjModel.from_xml_string(
+        '<mujoco model="cap_biped"><compiler angle="radian"/><worldbody>'
+        '<body name="pelvis" pos="0 0 0"><freejoint name="root"/>'
+        '<inertial pos="0 0 0" mass="5.0" diaginertia="0.05 0.05 0.05"/>'
+        f'<geom type="box" size="0.08 0.12 0.08"/>{cap_feet}</body></worldbody></mujoco>'
+    )
+    assert _has_geom(rob_sph, mujoco.mjtGeom.mjGEOM_CAPSULE)
+    dx_cap = (-0.05 * c2 - 0.02 * s2 - 0.04 * math.sin(0.5)) - (-0.05 * c3 + 0.02 * s3)
+    res_cap = _eval(rob_sph, 0.40, -0.3, 0.2)
+    assert res_cap.same_point_slide_mm == pytest.approx(abs(dx_cap) * 1e3, abs=1e-2)
+    res_cap_roll = _eval(rob_sph, 0.40, -0.3, 0.2, dx1=-dx_cap)
+    assert res_cap_roll.same_point_slide_mm == pytest.approx(0.0, abs=1e-2)
+
+
+def test_pareto_gate_paired_jerk_guard_unpaired_and_duplicates():
+    """Paired per-(robot, clip) jerk guard catches masked regressions without arbitrary epsilon."""
+
+    def _row(robot: str, clip: str, jerk: float, *, improved: bool = False) -> EMREvalResult:
+        return EMREvalResult(
+            clip_name=clip, robot_name=robot, num_frames=100, fps=30.0,
+            contact_source="source_h2r", raw_targets_provided=True,
+            floor_pen_rate_2mm=0.02 if improved else 0.20,
+            self_pen_rate_10mm=0.02 if improved else 0.10,
+            foot_slide_mm=4.0 if improved else 10.0, float_rate=0.05 if improved else 0.15,
+            mpjpe_mm=30.0, g_mpjpe_mm=40.0, joint_jerk=jerk, steady_fps=200.0,
+        )
+
+    # 1. Masked regression: dance dominates aggregate P95 (delta_p95 == 0) while fall clips
+    # regress +9.0% / +9.5%. Negligible noise on near-zero stand baseline passes.
+    suite = (
+        ("g1", "dance", 7200.0, 7200.0), ("rp1", "dance", 7400.0, 7400.0),
+        ("g1", "fall", 3550.0, 3870.0), ("rp1", "fall", 3457.0, 3786.0),
+        ("g1", "walk", 500.0, 500.0), ("g1", "stand", 0.0, 1e-8),
+    )
+    gate_masked = check_pareto_gate(
+        [_row(r, c, bj) for r, c, bj, _ in suite],
+        [_row(r, c, cj, improved=True) for r, c, _, cj in suite],
+    )
+    assert gate_masked.summaries["joint_jerk"].delta_p95 == pytest.approx(0.0)
+    assert gate_masked.passed is False
+    assert any("g1:fall" in msg and "joint_jerk" in msg for msg in gate_masked.regressions)
+    assert any("rp1:fall" in msg and "joint_jerk" in msg for msg in gate_masked.regressions)
+    assert not any("g1:stand" in msg for msg in gate_masked.regressions)
+
+    # 2. Moderate/low baselines: 9% regressions (e.g. 500 -> 545 rad/s^3, delta 45 < 50)
+    # and 0 -> 0.05 rad/s^3 must fail; +4%, 0 -> 1e-7, and explicit 10% override pass.
+    for b_jerk, c_jerk in ((500.0, 545.0), (10.0, 10.9), (0.0, 0.05)):
+        gate_reg = check_pareto_gate(
+            [_row("rp1", "clip", b_jerk)], [_row("rp1", "clip", c_jerk, improved=True)]
+        )
+        assert gate_reg.passed is False
+        assert any("rp1:clip" in msg and "joint_jerk" in msg for msg in gate_reg.regressions)
+    assert check_pareto_gate(
+        [_row("rp1", "walk", 500.0), _row("rp1", "stand", 0.0)],
+        [_row("rp1", "walk", 520.0, improved=True), _row("rp1", "stand", 1e-7, improved=True)],
+    ).passed is True
+    assert check_pareto_gate(
+        [_row("rp1", "walk", 500.0)], [_row("rp1", "walk", 545.0, improved=True)],
+        p95_rel_tols={"joint_jerk": 0.10},
+    ).passed is True
+
+    # 3. Respect unpaired clips and arbitrary ordering.
+    base_two = [_row("g1", "dance", 7200.0), _row("g1", "walk", 500.0)]
+    cand_extra = [
+        _row("g1", "walk", 500.0, improved=True),
+        _row("rp1", "extra_unpaired", 50000.0, improved=True),
+        _row("g1", "dance", 7200.0, improved=True),
+    ]
+    assert check_pareto_gate(base_two, cand_extra).passed is True
+    gate_missing = check_pareto_gate(base_two, [_row("g1", "dance", 7200.0, improved=True)])
+    assert gate_missing.passed is False
+    assert not gate_missing.regressions
+    assert any("missing baseline clip g1:walk" in msg for msg in gate_missing.hard_failures)
+
+    # 4. Duplicate (robot_name, clip_name) keys raise ValueError deterministically in any order.
+    w500, w600 = _row("g1", "walk", 500.0), _row("g1", "walk", 600.0)
+    c500, c900 = _row("g1", "walk", 500.0, improved=True), _row("g1", "walk", 900.0, improved=True)
+    for b_in, c_in in (([w500, w600], [c500]), ([w500], [c500, c900]), ([w500], [c900, c500])):
+        with pytest.raises(ValueError, match="duplicate"):
+            check_pareto_gate(b_in, c_in)
