@@ -43,6 +43,35 @@ class PreflightStatus(StrEnum):
     REJECTED = "rejected"
 
 
+def _parameter_schema(*, h2r: bool) -> dict[str, Any]:
+    """Expose solver options to tool discovery without hiding service validation errors."""
+    motion = "Flat motion only. " if h2r else ""
+    return {
+        "properties": {
+            "run_mode": {"type": "string", "enum": ["smoke", "full"], "default": "smoke"},
+            "limit_frames": {"type": "integer", "minimum": 1},
+            "frax_profile": {
+                "type": "string",
+                "enum": ["emr", "legacy"],
+                "description": "FRAX only. Defaults to the robot preset, then emr.",
+            },
+            "frax_contact_mode": {
+                "type": "string",
+                "enum": ["support", "off", "hierarchical"],
+                "description": (
+                    "FRAX only. EMR defaults to support. Use off to disable sole constraints. "
+                    "Legacy only accepts off. Hierarchical requires flat EMR motion. "
+                    "Omit to honor robot settings. Inspect plan.parameters for resolved values."
+                ),
+            },
+            "window_repair": {
+                "type": "boolean",
+                "description": motion + "Optional FRAX repair of local motion discontinuities.",
+            },
+        }
+    }
+
+
 class RetargetPreflightRequest(ContractModel):
     """User intent that the service resolves into an immutable plan."""
 
@@ -63,6 +92,7 @@ class RetargetPreflightRequest(ContractModel):
     parameters: dict[str, Any] = Field(
         default_factory=dict,
         description="Backend-independent and namespaced backend parameters.",
+        json_schema_extra=_parameter_schema(h2r=True),
     )
 
 
@@ -162,7 +192,9 @@ class R2RPreflightRequest(ContractModel):
     calibration_id: CalibrationId | None = None
     output_format: Annotated[str, Field(min_length=1, max_length=32)] = "csv"
     output_policy: OutputPolicy = OutputPolicy.CREATE_NEW
-    parameters: dict[str, Any] = Field(default_factory=dict)
+    parameters: dict[str, Any] = Field(
+        default_factory=dict, json_schema_extra=_parameter_schema(h2r=False)
+    )
 
 
 class R2RPlan(ContractModel):

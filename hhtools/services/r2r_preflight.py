@@ -39,6 +39,7 @@ from .preflight import (
     _backend_capability,
     _bundle_registration_request,
     _check,
+    _contact_parameter,
     _contained_file,
     _fail,
     _manifest_hashes,
@@ -46,6 +47,7 @@ from .preflight import (
     _parse_stable_file,
     _PreflightFailureError,
     _register_asset_action,
+    _resolve_frax_contact,
     _robot_bundle_and_preset,
     _scheduler_check,
 )
@@ -60,6 +62,7 @@ _PARAMETERS = frozenset(
         "source_fps",
         "retarget_fps",
         "frax_profile",
+        "frax_contact_mode",
         "window_repair",
     }
 )
@@ -285,6 +288,8 @@ def _normalize_parameters(
             )
         frax_profile = norm_profile
 
+    frax_contact_mode = _contact_parameter(parameters, backend_id, frax_profile)
+
     window_repair_present = (
         "window_repair" in parameters and parameters["window_repair"] is not None
     )
@@ -314,6 +319,8 @@ def _normalize_parameters(
         del normalized["ik_iterations"]
     if frax_profile is not None:
         normalized["frax_profile"] = frax_profile
+    if frax_contact_mode is not None:
+        normalized["frax_contact_mode"] = frax_contact_mode
     if window_repair:
         normalized["window_repair"] = True
     return normalized
@@ -682,6 +689,8 @@ class R2RPreflightService:
                 backend_limits=backend.limits,
                 backend_id=backend.backend_id,
             )
+            if backend.backend_id == "frax":
+                _resolve_frax_contact(parameters, target, scene=False)
             checks.append(
                 _check(
                     "PARAMETERS_VALID",

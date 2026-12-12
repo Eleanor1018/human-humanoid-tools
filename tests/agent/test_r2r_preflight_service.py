@@ -244,6 +244,12 @@ def test_r2r_preflight_defaults_to_frax(
     assert response.plan.backend == "frax"
     assert response.recommended_backend == "frax"
     assert "ik_iterations" not in response.plan.parameters
+    assert response.plan.parameters["frax_profile"] == "emr"
+    assert response.plan.parameters["frax_contact_mode"] == "support"
+    params = {**request.parameters, "frax_contact_mode": "off"}
+    disabled = service.preflight_r2r(request.model_copy(update={"parameters": params}))
+    assert disabled.plan is not None and disabled.plan.plan_id != response.plan.plan_id
+    assert disabled.plan.parameters["frax_contact_mode"] == "off"
 
 
 def test_missing_pair_calibration_returns_exact_agent_action(

@@ -252,12 +252,14 @@ _COMMAND_SPECS: dict[tuple[str, ...], _CliCommandSpec] = {
     ("preflight",): _CliCommandSpec(("preflight",), "Validate and freeze an execution plan."),
     ("preflight", "retarget"): _CliCommandSpec(
         ("preflight", "retarget"),
-        "Validate one retarget request and freeze an immutable plan.",
+        "Freeze an H2R plan. FRAX parameters.frax_contact_mode accepts support "
+        "(EMR default), off or hierarchical (flat only).",
         options=(_REQUEST_ARGUMENT,),
     ),
     ("preflight", "r2r"): _CliCommandSpec(
         ("preflight", "r2r"),
-        "Validate one robot-to-robot request and freeze both robot identities.",
+        "Freeze an R2R plan. FRAX parameters.frax_contact_mode accepts support "
+        "(EMR default), off or hierarchical.",
         options=(_REQUEST_ARGUMENT,),
     ),
     ("preflight", "batch"): _CliCommandSpec(

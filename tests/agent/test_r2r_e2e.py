@@ -43,13 +43,23 @@ def _write_robot_bundle(model, root: Path) -> Path:
     return target
 
 
-@pytest.mark.parametrize("trajectory_format", ["csv", "isaaclab_npz"])
+@pytest.mark.parametrize(
+    ("trajectory_format", "backend"),
+    [("csv", "newton"), ("isaaclab_npz", "newton"), ("csv", "frax")],
+)
 def test_agent_runs_self_contained_r2r_plan_to_verified_artifacts(
     tmp_path: Path,
     monkeypatch,
     grounding_robot_pair,
     trajectory_format: str,
+    backend: str,
 ) -> None:
+    if backend == "frax":
+        from hhtools.retarget.frax_backend import frax_available
+
+        if not frax_available():
+            pytest.skip("FRAX is optional")
+
     source_model, target_model = grounding_robot_pair
     source_root = tmp_path / "source"
     robot_root = tmp_path / "robots"
@@ -166,7 +176,7 @@ def test_agent_runs_self_contained_r2r_plan_to_verified_artifacts(
                             "target_robot_id": target_model.preset.name,
                             "target_robot_asset_id": target_robot.structured_content["asset_id"],
                             "output_format": "csv",
-                            "backend": "newton",
+                            "backend": backend,
                             "parameters": {
                                 "run_mode": "smoke",
                                 "limit_frames": 1,
@@ -176,7 +186,10 @@ def test_agent_runs_self_contained_r2r_plan_to_verified_artifacts(
                 )
                 preflight = preflight_result.structured_content
                 assert preflight["status"] == "ready", preflight
-                assert preflight["plan"]["backend"] == "newton"
+                assert preflight["plan"]["backend"] == backend
+                if backend == "frax":
+                    assert preflight["plan"]["parameters"]["frax_profile"] == "emr"
+                    assert preflight["plan"]["parameters"]["frax_contact_mode"] == "support"
                 assert preflight["plan"]["source_robot_id"] == source_model.preset.name
                 assert preflight["plan"]["target_robot_id"] == target_model.preset.name
 
@@ -191,7 +204,7 @@ def test_agent_runs_self_contained_r2r_plan_to_verified_artifacts(
                     },
                 )
                 view = started.structured_content
-                deadline = time.monotonic() + 30.0
+                deadline = time.monotonic() + (90.0 if backend == "frax" else 30.0)
                 while view["state"] in {"queued", "running"}:
                     remaining = deadline - time.monotonic()
                     assert remaining > 0, view
@@ -229,7 +242,12 @@ def test_agent_runs_self_contained_r2r_plan_to_verified_artifacts(
                 assert manifest.job_spec.source_robot is not None
                 assert manifest.job_spec.source_robot.robot_id == source_model.preset.name
                 assert manifest.job_spec.robot.robot_id == target_model.preset.name
-                assert manifest.execution_provenance.backend == "newton"
+                assert manifest.execution_provenance.backend == backend
+                if backend == "frax":
+                    assert view["summary"]["frax_profile"] == "emr"
+                    assert view["summary"]["frax_contact_mode"] == "support"
+                    for key in ("frax_profile", "frax_contact_mode"):
+                        assert manifest.summary[key] == view["summary"][key]
                 assert (
                     manifest.execution_provenance.source_robot_asset_id
                     == source_robot.structured_content["asset_id"]

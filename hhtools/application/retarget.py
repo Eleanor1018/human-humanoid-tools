@@ -90,6 +90,13 @@ def _normalize_frax_profile(frax_profile: str | None) -> str | None:
     return normalize_frax_profile(frax_profile)
 
 
+def _normalize_frax_contact_mode(frax_contact_mode: str | None) -> str | None:
+    """Validate an optional FRAX contact mode without importing JAX."""
+    from hhtools.contracts.execution import normalize_frax_contact_mode
+
+    return normalize_frax_contact_mode(frax_contact_mode, allow_empty_as_none=False)
+
+
 def _normalize_hand_retarget_mode(hand_retarget_mode: str | None) -> str | None:
     """Validate an optional dexterous hand retarget mode without importing JAX."""
     from hhtools.contracts.execution import normalize_hand_retarget_mode
@@ -109,9 +116,32 @@ def _retarget_scene_clip(
     cal_path,
     foot_clamp_anti_penetration,
     frax_profile: str | None = None,
+    frax_contact_mode: str | None = None,
     hand_retarget_mode: str | None = None,
 ):
     """Run a terrain / object clip on the FRAX scene solver or interaction-mesh."""
+    norm_profile = _normalize_frax_profile(frax_profile)
+    norm_contact_mode = _normalize_frax_contact_mode(frax_contact_mode)
+    norm_hand_mode = _normalize_hand_retarget_mode(hand_retarget_mode)
+    if norm_profile is not None and backend != "frax":
+        raise ValueError(f"frax_profile={norm_profile!r} requires backend='frax', got {backend!r}")
+    if norm_contact_mode is not None and backend != "frax":
+        raise ValueError(
+            f"frax_contact_mode={norm_contact_mode!r} requires backend='frax', got {backend!r}"
+        )
+    if norm_hand_mode is not None and backend != "frax":
+        raise ValueError(
+            f"hand_retarget_mode={norm_hand_mode!r} requires backend='frax', got {backend!r}"
+        )
+    if norm_profile == "legacy" and norm_contact_mode not in (None, "off"):
+        raise ValueError(
+            f"frax_contact_mode={norm_contact_mode!r} is incompatible with frax_profile='legacy'"
+        )
+    if norm_contact_mode == "hierarchical":
+        raise ValueError(
+            "frax_contact_mode='hierarchical' is flat-only and not supported for scene retargeting"
+        )
+
     from hhtools.retarget.interaction_mesh.config import InteractionMeshPipelineConfig
 
     im_cfg = InteractionMeshPipelineConfig()
@@ -137,13 +167,20 @@ def _retarget_scene_clip(
         frax_cfg = None
         scene_cfg = None
         frax_overrides: dict[str, object] = {}
-        if frax_profile is not None:
-            frax_overrides["profile"] = frax_profile
-            scene_cfg = FraxSceneConfig.from_profile(frax_profile)  # type: ignore[arg-type]
-        if hand_retarget_mode is not None:
-            frax_overrides["hand_retarget_mode"] = hand_retarget_mode
+        if norm_profile is not None:
+            frax_overrides["profile"] = norm_profile
+            scene_cfg = FraxSceneConfig.from_profile(norm_profile)  # type: ignore[arg-type]
+        if norm_contact_mode is not None:
+            frax_overrides["contact_mode"] = norm_contact_mode
+        if norm_hand_mode is not None:
+            frax_overrides["hand_retarget_mode"] = norm_hand_mode
         if frax_overrides:
             frax_cfg = frax_config_for_preset(preset, **frax_overrides)
+        if getattr(frax_cfg, "contact_mode", None) == "hierarchical":
+            raise ValueError(
+                "frax_contact_mode='hierarchical' is flat-only and not supported for scene "
+                "retargeting"
+            )
 
         if cal_path is not None:
             pipe = FraxScenePipeline.from_calibration(
@@ -227,27 +264,45 @@ def _retarget_single(
     foot_clamp_anti_penetration: bool | None = None,
     preset=None,
     frax_profile: str | None = None,
+    frax_contact_mode: str | None = None,
     hand_retarget_mode: str | None = None,
     window_repair: bool | None = None,
 ):
     """Run one clip through the requested backend, returning RetargetedMotion.
 
-    ``frax_profile`` and ``hand_retarget_mode`` apply to both flat FRAX
-    retargeting and scene FRAX retargeting.
+    ``frax_profile``, ``frax_contact_mode``, and ``hand_retarget_mode`` apply
+    to both flat FRAX retargeting and scene FRAX retargeting, except that
+    ``frax_contact_mode='hierarchical'`` is flat-only.
     """
     from hhtools.retarget.calibration import resolve_preset_calibration_file
     from hhtools.robot.retarget_profile import bundled_scaler_path
 
     norm_profile = _normalize_frax_profile(frax_profile)
+    norm_contact_mode = _normalize_frax_contact_mode(frax_contact_mode)
     norm_hand_mode = _normalize_hand_retarget_mode(hand_retarget_mode)
     if norm_profile is not None and backend != "frax":
         raise ValueError(f"frax_profile={norm_profile!r} requires backend='frax', got {backend!r}")
+    if norm_contact_mode is not None and backend != "frax":
+        raise ValueError(
+            f"frax_contact_mode={norm_contact_mode!r} requires backend='frax', got {backend!r}"
+        )
     if norm_hand_mode is not None and backend != "frax":
         raise ValueError(
             f"hand_retarget_mode={norm_hand_mode!r} requires backend='frax', got {backend!r}"
         )
     if window_repair is True and backend != "frax":
         raise ValueError(f"window_repair requires backend='frax', got {backend!r}")
+    if norm_profile == "legacy" and norm_contact_mode not in (None, "off"):
+        raise ValueError(
+            f"frax_contact_mode={norm_contact_mode!r} is incompatible with frax_profile='legacy'"
+        )
+    has_scene = getattr(motion, "terrain", None) is not None or bool(
+        getattr(motion, "objects", None)
+    )
+    if has_scene and norm_contact_mode == "hierarchical":
+        raise ValueError(
+            "frax_contact_mode='hierarchical' is flat-only and not supported for scene retargeting"
+        )
 
     if preset is None:
         from hhtools.robot.registry import get as get_preset
@@ -278,10 +333,6 @@ def _retarget_single(
                 expected_frames=orig_n,
             )
 
-    has_scene = getattr(motion, "terrain", None) is not None or bool(
-        getattr(motion, "objects", None)
-    )
-
     if backend == "interaction_mesh" or (backend == "frax" and has_scene):
         return _retarget_scene_clip(
             model,
@@ -294,6 +345,7 @@ def _retarget_single(
             cal_path=cal_path,
             foot_clamp_anti_penetration=foot_clamp_anti_penetration,
             frax_profile=norm_profile,
+            frax_contact_mode=norm_contact_mode,
             hand_retarget_mode=norm_hand_mode,
         )
 
@@ -345,6 +397,8 @@ def _retarget_single(
         frax_overrides: dict[str, object] = {}
         if norm_profile is not None:
             frax_overrides["profile"] = norm_profile
+        if norm_contact_mode is not None:
+            frax_overrides["contact_mode"] = norm_contact_mode
         if norm_hand_mode is not None:
             frax_overrides["hand_retarget_mode"] = norm_hand_mode
         if window_repair is not None:
@@ -421,6 +475,7 @@ def _retarget_single(
 
 
 __all__ = [
+    "_normalize_frax_contact_mode",
     "_normalize_frax_profile",
     "_normalize_hand_retarget_mode",
     "_request_human_height",

@@ -1998,6 +1998,7 @@ def retarget_robot_to_robot(
     progress_callback=None,
     frax_config=None,
     frax_profile: str | None = None,
+    frax_contact_mode: str | None = None,
     window_repair: bool | None = None,
 ) -> RetargetedMotion:
     """Retarget a canonical ``source_motion`` (from source FK) onto the target.
@@ -2026,6 +2027,9 @@ def retarget_robot_to_robot(
                     f"got {frax_profile!r}"
                 )
             norm_profile = cleaned
+    from hhtools.contracts.execution import normalize_frax_contact_mode
+
+    norm_contact_mode = normalize_frax_contact_mode(frax_contact_mode)
     if frax_config is not None and norm_profile is not None:
         raise ValueError("pass either frax_config or frax_profile, not both")
     if not backend:
@@ -2034,10 +2038,24 @@ def retarget_robot_to_robot(
         backend = default_ik_backend()
     backend = backend.strip().lower()
     if backend != "frax" and (
-        norm_profile is not None or frax_config is not None or window_repair is True
+        norm_profile is not None
+        or norm_contact_mode is not None
+        or frax_config is not None
+        or window_repair is True
     ):
         raise ValueError(
-            f"frax_profile / frax_config / window_repair requires backend='frax', got {backend!r}"
+            "frax_profile / frax_contact_mode / frax_config / window_repair "
+            f"requires backend='frax', got {backend!r}"
+        )
+    if norm_profile == "legacy" and norm_contact_mode not in (None, "off"):
+        raise ValueError(
+            f"frax_contact_mode={norm_contact_mode!r} is incompatible with frax_profile='legacy'"
+        )
+    if backend == "frax" and norm_contact_mode == "hierarchical" and (
+        source_motion.terrain is not None or bool(source_motion.objects)
+    ):
+        raise ValueError(
+            "frax_contact_mode='hierarchical' is flat-only and not supported for scene retargeting"
         )
     effective_motion = _ensure_r2r_source_geometry_meta(source_model, source_motion)
     cfg, ref = _build_scaler_config(source_model, target_model, calibrated_joint_q)
@@ -2070,19 +2088,35 @@ def retarget_robot_to_robot(
                     "hand_retarget_mode is only supported for H2R retargeting, not R2R "
                     f"(got {hmode!r})"
                 )
+            cfg_overrides: dict[str, object] = {}
+            if norm_contact_mode is not None and norm_contact_mode != getattr(
+                eff_frax_cfg, "contact_mode", None
+            ):
+                cfg_overrides["contact_mode"] = norm_contact_mode
             if window_repair is not None and bool(window_repair) != getattr(
                 eff_frax_cfg, "window_repair", False
             ):
-                eff_frax_cfg = eff_frax_cfg.with_overrides(window_repair=bool(window_repair))
-        elif norm_profile is not None or window_repair is not None:
+                cfg_overrides["window_repair"] = bool(window_repair)
+            if cfg_overrides:
+                eff_frax_cfg = eff_frax_cfg.with_overrides(**cfg_overrides)
+        elif (
+            norm_profile is not None or norm_contact_mode is not None or window_repair is not None
+        ):
             r2r_overrides: dict[str, object] = {}
             if norm_profile is not None:
                 r2r_overrides["profile"] = norm_profile
+            if norm_contact_mode is not None:
+                r2r_overrides["contact_mode"] = norm_contact_mode
             if window_repair is not None:
                 r2r_overrides["window_repair"] = bool(window_repair)
             eff_frax_cfg = frax_config_for_preset(target_model.preset, **r2r_overrides)
             if getattr(eff_frax_cfg, "hand_retarget_mode", "off") != "off":
                 eff_frax_cfg = eff_frax_cfg.with_overrides(hand_retarget_mode="off")
+        if getattr(eff_frax_cfg, "contact_mode", None) == "hierarchical":
+            raise ValueError(
+                "frax_contact_mode='hierarchical' is flat-only and not supported for scene "
+                "retargeting"
+            )
         if norm_profile is not None:
             eff_scene_cfg = FraxSceneConfig.from_profile(norm_profile)
 
@@ -2183,14 +2217,25 @@ def retarget_robot_to_robot(
                     "hand_retarget_mode is only supported for H2R retargeting, not R2R "
                     f"(got {hmode!r})"
                 )
+            cfg_overrides = {}
+            if norm_contact_mode is not None and norm_contact_mode != getattr(
+                eff_frax_cfg, "contact_mode", None
+            ):
+                cfg_overrides["contact_mode"] = norm_contact_mode
             if window_repair is not None and bool(window_repair) != getattr(
                 eff_frax_cfg, "window_repair", False
             ):
-                eff_frax_cfg = eff_frax_cfg.with_overrides(window_repair=bool(window_repair))
-        elif norm_profile is not None or window_repair is not None:
-            r2r_overrides: dict[str, object] = {}
+                cfg_overrides["window_repair"] = bool(window_repair)
+            if cfg_overrides:
+                eff_frax_cfg = eff_frax_cfg.with_overrides(**cfg_overrides)
+        elif (
+            norm_profile is not None or norm_contact_mode is not None or window_repair is not None
+        ):
+            r2r_overrides = {}
             if norm_profile is not None:
                 r2r_overrides["profile"] = norm_profile
+            if norm_contact_mode is not None:
+                r2r_overrides["contact_mode"] = norm_contact_mode
             if window_repair is not None:
                 r2r_overrides["window_repair"] = bool(window_repair)
             eff_frax_cfg = frax_config_for_preset(target_model.preset, **r2r_overrides)

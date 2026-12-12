@@ -672,7 +672,11 @@ def create_mcp_server(
         request: RetargetPreflightRequest,
         context: Context[AgentRuntime, Any],
     ) -> PreflightResponse:
-        """Validate an H2R intent and freeze an immutable smoke or full plan."""
+        """Freeze an H2R plan. FRAX defaults to emr + support unless the robot overrides it.
+
+        Use parameters.frax_contact_mode for off, support or flat-only hierarchical.
+        Inspect plan.parameters before passing the ready plan_id to start_job.
+        """
 
         return _tool_call(lambda: _runtime(context).preflight.preflight_retarget(request))
 
@@ -681,7 +685,10 @@ def create_mcp_server(
         request: R2RPreflightRequest,
         context: Context[AgentRuntime, Any],
     ) -> R2RPreflightResponse:
-        """Validate one scene-free R2R intent and freeze both robot identities."""
+        """Freeze a scene-free R2R plan. FRAX supports parameters.frax_contact_mode.
+
+        EMR defaults to support. Inspect the resolved mode and both robot IDs before start_job.
+        """
 
         return _tool_call(lambda: _runtime(context).r2r_preflight.preflight_r2r(request))
 

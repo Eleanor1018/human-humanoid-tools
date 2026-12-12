@@ -11,6 +11,8 @@ from .common import AssetId, ContractModel, Sha256Hex
 ExecutionIdentifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 FraxProfile = Literal["legacy", "emr"]
 FRAX_PROFILES: frozenset[str] = frozenset({"legacy", "emr"})
+FraxContactMode = Literal["off", "support", "hierarchical"]
+FRAX_CONTACT_MODES: frozenset[str] = frozenset({"off", "support", "hierarchical"})
 HandRetargetMode = Literal["off", "auto", "kp", "hm", "two_stage"]
 HAND_RETARGET_MODES: frozenset[str] = frozenset({"off", "auto", "kp", "hm", "two_stage"})
 PositiveExecutionFloat = Annotated[float, Field(gt=0, allow_inf_nan=False)]
@@ -34,6 +36,30 @@ def normalize_frax_profile(
         raise ValueError(f"frax_profile must be one of {sorted(FRAX_PROFILES)}, got {value!r}")
     if norm not in FRAX_PROFILES:
         raise ValueError(f"frax_profile must be one of {sorted(FRAX_PROFILES)}, got {value!r}")
+    return norm  # type: ignore[return-value]
+
+
+def normalize_frax_contact_mode(
+    value: Any,
+    *,
+    allow_empty_as_none: bool = False,
+) -> FraxContactMode | None:
+    """Validate and canonicalize an optional FRAX contact mode without importing JAX."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"frax_contact_mode must be a string, got {type(value).__name__}")
+    norm = value.strip().lower()
+    if not norm:
+        if allow_empty_as_none:
+            return None
+        raise ValueError(
+            f"frax_contact_mode must be one of {sorted(FRAX_CONTACT_MODES)}, got {value!r}"
+        )
+    if norm not in FRAX_CONTACT_MODES:
+        raise ValueError(
+            f"frax_contact_mode must be one of {sorted(FRAX_CONTACT_MODES)}, got {value!r}"
+        )
     return norm  # type: ignore[return-value]
 
 
@@ -77,6 +103,7 @@ class SolverExecutionOptions(ContractModel):
     ik_iterations: PositiveExecutionInt = 24
     retarget_fps: PositiveExecutionFloat | None = None
     frax_profile: FraxProfile | None = None
+    frax_contact_mode: FraxContactMode | None = None
     window_repair: Annotated[bool, Field(strict=True)] = False
 
     @field_validator("frax_profile", mode="before")
@@ -86,6 +113,23 @@ class SolverExecutionOptions(ContractModel):
             norm = value.strip().lower()
             return norm or None
         return value
+
+    @field_validator("frax_contact_mode", mode="before")
+    @classmethod
+    def _normalize_contact_mode_input(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return normalize_frax_contact_mode(value, allow_empty_as_none=False)
+
+    @model_validator(mode="after")
+    def validate_frax_contact_options(self) -> SolverExecutionOptions:
+        if (
+            self.frax_profile == "legacy"
+            and self.frax_contact_mode is not None
+            and self.frax_contact_mode != "off"
+        ):
+            raise ValueError("frax_contact_mode cannot be enabled when frax_profile is legacy")
+        return self
 
 
 class HumanRetargetExecutionOptions(SolverExecutionOptions):
@@ -123,6 +167,8 @@ class AgentH2RExecutionParameters(HumanRetargetExecutionOptions):
             raise ValueError(f"{self.backend} execution cannot declare ik_iterations")
         if self.backend != "frax" and self.frax_profile is not None:
             raise ValueError(f"{self.backend} execution cannot declare frax_profile")
+        if self.backend != "frax" and self.frax_contact_mode is not None:
+            raise ValueError(f"{self.backend} execution cannot declare frax_contact_mode")
         if self.backend != "frax" and self.window_repair:
             raise ValueError(f"{self.backend} execution cannot enable window_repair")
         if self.backend != "frax" and self.use_refined_object_poses:
@@ -149,6 +195,8 @@ class AgentR2RExecutionParameters(SolverExecutionOptions):
             raise ValueError("frax execution cannot declare ik_iterations")
         if self.backend != "frax" and self.frax_profile is not None:
             raise ValueError(f"{self.backend} execution cannot declare frax_profile")
+        if self.backend != "frax" and self.frax_contact_mode is not None:
+            raise ValueError(f"{self.backend} execution cannot declare frax_contact_mode")
         if self.backend != "frax" and self.window_repair:
             raise ValueError(f"{self.backend} execution cannot enable window_repair")
         if self.run_mode == "full" and self.limit_frames is not None:
@@ -195,7 +243,9 @@ __all__ = [
     "AgentR2RExecutionParameters",
     "ExecutionIdentifier",
     "ExecutionProvenance",
+    "FRAX_CONTACT_MODES",
     "FRAX_PROFILES",
+    "FraxContactMode",
     "FraxProfile",
     "HAND_RETARGET_MODES",
     "HandRetargetMode",
@@ -203,6 +253,7 @@ __all__ = [
     "PositiveExecutionFloat",
     "PositiveExecutionInt",
     "SolverExecutionOptions",
+    "normalize_frax_contact_mode",
     "normalize_frax_profile",
     "normalize_hand_retarget_mode",
     "parse_strict_bool",

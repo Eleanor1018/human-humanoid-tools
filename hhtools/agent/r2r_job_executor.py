@@ -30,7 +30,7 @@ from hhtools.services.jobs import (
 )
 from hhtools.services.retarget import RetargetServiceError
 
-from .h2r_job_executor import _is_cuda_oom, _quality_verdict
+from .h2r_job_executor import _extract_frax_telemetry, _is_cuda_oom, _quality_verdict
 
 _log = logging.getLogger(__name__)
 
@@ -106,6 +106,7 @@ class RunR2R(Protocol):
         ik_iterations: int,
         progress_callback: Callable[[int, int], None],
         frax_profile: str | None = None,
+        frax_contact_mode: str | None = None,
         window_repair: bool = False,
     ) -> Any: ...
 
@@ -306,6 +307,8 @@ class R2RJobExecutor:
             r2r_extra: dict[str, Any] = {}
             if parameters.frax_profile is not None:
                 r2r_extra["frax_profile"] = parameters.frax_profile
+            if parameters.frax_contact_mode is not None:
+                r2r_extra["frax_contact_mode"] = parameters.frax_contact_mode
             if parameters.window_repair:
                 r2r_extra["window_repair"] = True
             retargeted = self._bindings.run_r2r(
@@ -351,24 +354,12 @@ class R2RJobExecutor:
                 retargeted,
             )
             context.raise_if_cancelled()
-            emr_meta: dict[str, Any] = {}
-            if parameters.frax_profile is not None:
-                emr_meta["frax_profile"] = parameters.frax_profile
-            ret_meta = getattr(retargeted, "meta", None)
-            if not isinstance(ret_meta, dict):
-                ret_meta = getattr(retargeted, "metadata", None)
-            frax_meta = ret_meta.get("frax") if isinstance(ret_meta, dict) else None
-            wr_meta = (
-                ret_meta.get("window_repair")
-                if isinstance(ret_meta, dict) and isinstance(ret_meta.get("window_repair"), dict)
-                else (frax_meta.get("window_repair") if isinstance(frax_meta, dict) else None)
+            emr_meta = _extract_frax_telemetry(
+                retargeted,
+                backend=spec.backend,
+                requested_frax_profile=parameters.frax_profile,
+                requested_frax_contact_mode=parameters.frax_contact_mode,
             )
-            if (
-                isinstance(wr_meta, dict)
-                and bool(wr_meta.get("enabled"))
-                and not wr_meta.get("skipped_reason")
-            ):
-                emr_meta["window_repair"] = True
             context.publish_json(
                 kind="preview",
                 document=dict(preview.document),

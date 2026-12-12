@@ -61,6 +61,41 @@
     },
     "parameters": {
       "additionalProperties": true,
+      "properties": {
+        "frax_contact_mode": {
+          "description": "FRAX only. EMR defaults to support. Use off to disable sole constraints. Legacy only accepts off. Hierarchical requires flat EMR motion. Omit to honor robot settings. Inspect plan.parameters for resolved values.",
+          "enum": [
+            "support",
+            "off",
+            "hierarchical"
+          ],
+          "type": "string"
+        },
+        "frax_profile": {
+          "description": "FRAX only. Defaults to the robot preset, then emr.",
+          "enum": [
+            "emr",
+            "legacy"
+          ],
+          "type": "string"
+        },
+        "limit_frames": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "run_mode": {
+          "default": "smoke",
+          "enum": [
+            "smoke",
+            "full"
+          ],
+          "type": "string"
+        },
+        "window_repair": {
+          "description": "Optional FRAX repair of local motion discontinuities.",
+          "type": "boolean"
+        }
+      },
       "title": "Parameters",
       "type": "object"
     },

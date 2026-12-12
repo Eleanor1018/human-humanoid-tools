@@ -28,6 +28,7 @@ from hhtools.application.retarget import (
     _request_human_height,
 )
 from hhtools.application.state import Job, _snapshot_job_request
+from hhtools.contracts.execution import normalize_frax_contact_mode
 from hhtools.services.routing import default_ik_backend, motion_has_scene
 from hhtools.web.server.batch_runtime import (
     _batch_export_retargeted_chunk,
@@ -120,6 +121,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
             limit_frames = body.get("limit_frames")
             foot_clamp_anti_penetration = bool(body.get("foot_clamp_anti_penetration", False))
             frax_profile = _normalize_frax_profile(body.get("frax_profile"))
+            frax_contact_mode = normalize_frax_contact_mode(body.get("frax_contact_mode"))
             hand_retarget_mode = _normalize_hand_retarget_mode(body.get("hand_retarget_mode"))
             if "use_refined_object_poses" in body:
                 from hhtools.contracts.execution import parse_strict_bool
@@ -141,6 +143,11 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     raise ValueError(
                         f"frax_profile={frax_profile!r} requires backend='frax', got {backend!r}"
                     )
+                if frax_contact_mode is not None:
+                    raise ValueError(
+                        f"frax_contact_mode={frax_contact_mode!r} requires backend='frax', "
+                        f"got {backend!r}"
+                    )
                 if use_refined_object_poses:
                     raise ValueError(
                         f"use_refined_object_poses requires backend='frax', got {backend!r}"
@@ -152,6 +159,12 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     )
                 if window_repair_present:
                     raise ValueError(f"window_repair requires backend='frax', got {backend!r}")
+            if (
+                frax_profile == "legacy"
+                and frax_contact_mode is not None
+                and frax_contact_mode != "off"
+            ):
+                raise ValueError("frax_contact_mode cannot be enabled when frax_profile is legacy")
             requested_batch = max(1, min(256, int(body.get("batch_size", 16))))
             batch_size = requested_batch
             source_root: Path | None = None
@@ -200,6 +213,10 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
             }
             if frax_profile is not None:
                 effective_request["frax_profile"] = frax_profile
+            if frax_contact_mode is not None:
+                effective_request["frax_contact_mode"] = frax_contact_mode
+            else:
+                effective_request.pop("frax_contact_mode", None)
             if use_refined_object_poses:
                 effective_request["use_refined_object_poses"] = True
             if hand_retarget_mode is not None:
@@ -243,6 +260,10 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                 clip_progress=0.0,
             )
 
+            seq_contact_kwargs: dict[str, object] = {}
+            if frax_contact_mode is not None:
+                seq_contact_kwargs["frax_contact_mode"] = frax_contact_mode
+
             # FRAX reuses one compiled solver per robot and frame rate, so clips
             # run one after another through the same path as a single retarget.
             if backend in ("interaction_mesh", "frax"):
@@ -277,6 +298,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     use_refined_object_poses=use_refined_object_poses,
                     hand_retarget_mode=hand_retarget_mode,
                     window_repair=window_repair,
+                    **seq_contact_kwargs,
                 )
             else:
                 from collections import defaultdict
@@ -492,6 +514,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     use_refined_object_poses=use_refined_object_poses,
                     hand_retarget_mode=hand_retarget_mode,
                     window_repair=window_repair,
+                    **seq_contact_kwargs,
                 )
 
             if failure_log is not None:
@@ -565,6 +588,19 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
         except ValueError as err:
             raise HTTPException(status_code=422, detail=str(err)) from err
         try:
+            frax_contact_mode = normalize_frax_contact_mode(request.get("frax_contact_mode"))
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+        if (
+            frax_profile == "legacy"
+            and frax_contact_mode is not None
+            and frax_contact_mode != "off"
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="frax_contact_mode cannot be enabled when frax_profile is legacy",
+            )
+        try:
             hand_retarget_mode = _normalize_hand_retarget_mode(request.get("hand_retarget_mode"))
         except ValueError as err:
             raise HTTPException(status_code=422, detail=str(err)) from err
@@ -604,6 +640,10 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
         if effective_backend != "frax":
             if frax_profile is not None:
                 raise HTTPException(status_code=422, detail="frax_profile requires backend='frax'")
+            if frax_contact_mode is not None:
+                raise HTTPException(
+                    status_code=422, detail="frax_contact_mode requires backend='frax'"
+                )
             if use_refined:
                 raise HTTPException(
                     status_code=422, detail="use_refined_object_poses requires backend='frax'"
@@ -618,6 +658,10 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
             request["frax_profile"] = frax_profile
         else:
             request.pop("frax_profile", None)
+        if frax_contact_mode is not None:
+            request["frax_contact_mode"] = frax_contact_mode
+        else:
+            request.pop("frax_contact_mode", None)
         if hand_retarget_mode is not None:
             request["hand_retarget_mode"] = hand_retarget_mode
         else:

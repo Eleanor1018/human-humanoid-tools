@@ -403,6 +403,28 @@ def test_preflight_defaults_plain_motion_to_frax(tmp_path: Path) -> None:
     assert "ik_iterations" not in response.plan.parameters
 
 
+def test_frax_plan_hash_includes_resolved_contact_behavior(tmp_path: Path) -> None:
+    service, motion_id, robot_id, _ = _setup(tmp_path)
+
+    def build(**options):
+        response = service.preflight_retarget(
+            _request(motion_id, robot_id, backend="frax", parameters=options)
+        )
+        assert response.status is PreflightStatus.READY, response.error
+        assert response.plan is not None
+        return response.plan
+
+    default = build()
+    assert default.parameters["frax_profile"] == "emr"
+    assert default.parameters["frax_contact_mode"] == "support"
+    assert default.plan_id == build(frax_profile="emr", frax_contact_mode="support").plan_id
+    off = build(frax_contact_mode="off")
+    hierarchical = build(frax_contact_mode="hierarchical")
+    legacy = build(frax_profile="legacy")
+    assert legacy.parameters["frax_contact_mode"] == "off"
+    assert len({p.plan_id for p in (default, off, hierarchical, legacy)}) == 4
+
+
 def test_preflight_falls_back_to_newton_when_frax_is_unavailable(tmp_path: Path) -> None:
     service, motion_id, robot_id, _ = _setup(tmp_path)
     capabilities = _capabilities()

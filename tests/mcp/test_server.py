@@ -778,6 +778,15 @@ async def test_mcp_tool_schemas_are_generated_from_public_pydantic_contracts() -
 
     assert all(tool.input_schema["additionalProperties"] is False for tool in tools)
 
+    for tool_name, model in [
+        ("preflight_retarget", "RetargetPreflightRequest"),
+        ("preflight_r2r", "R2RPreflightRequest"),
+    ]:
+        tool = _tool_by_name(tools, tool_name)
+        params = tool.input_schema["$defs"][model]["properties"]["parameters"]["properties"]
+        assert set(params["frax_contact_mode"]["enum"]) == {"off", "support", "hierarchical"}
+        assert "support" in params["frax_contact_mode"]["description"]
+
     register = _tool_by_name(tools, "register_asset_bundle")
     registration = register.input_schema["$defs"]["AssetRegistrationRequest"]
     assert register.input_schema["required"] == ["request"]
@@ -926,6 +935,23 @@ async def test_calibration_tools_return_a_vision_preview_and_silent_save_receipt
     assert preview.content[1].mime_type == "image/png"
     assert saved.structured_content["saved"] is True
     assert fixture.calibration.calls == ["status", "propose", "validate", "preview", "save"]
+
+
+@pytest.mark.anyio
+async def test_mcp_transports_contact_requests_without_starting_a_job() -> None:
+    fixture = _Fixture()
+    common = {"backend": "frax", "parameters": {"frax_contact_mode": "off"}}
+    async with Client(fixture.server(), raise_exceptions=True) as client:
+        h2r = {**common, "robot_id": "target", "motion_asset_id": _ASSET_ID}
+        r2r = {
+            **common, "source_robot_id": "source", "target_robot_id": "target",
+            "trajectory_asset_id": _ASSET_ID,
+        }
+        await client.call_tool("preflight_retarget", {"request": h2r})
+        await client.call_tool("preflight_r2r", {"request": r2r})
+    assert fixture.preflight.calls[0].parameters["frax_contact_mode"] == "off"
+    assert fixture.r2r_preflight.calls[0].parameters["frax_contact_mode"] == "off"
+    assert not fixture.jobs.start_calls
 
 
 @pytest.mark.anyio

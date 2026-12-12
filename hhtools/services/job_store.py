@@ -283,6 +283,29 @@ def _summary_for_spec(spec: JobSpecV2) -> dict[str, Any]:
     return summary
 
 
+def _frax_result_fields(artifacts: Sequence[ArtifactDescriptor]) -> dict[str, str | int]:
+    """Project bounded result fields without changing the stored JobSpec summary."""
+    fields: dict[str, str | int] = {}
+    # A completed, single-item execution publishes one preview with solver metadata.
+    for artifact in artifacts:
+        if artifact.kind != "preview":
+            continue
+        meta = artifact.metadata
+        for key, allowed in (
+            ("frax_profile", ("legacy", "emr")),
+            ("frax_contact_mode", ("off", "support", "hierarchical")),
+        ):
+            value = meta.get(key)
+            if isinstance(value, str) and value in allowed:
+                fields[key] = value
+        for key in ("qp_hierarchy_attempts", "qp_hierarchy_fallbacks"):
+            count = meta.get(key)
+            if type(count) is int and 0 <= count <= 2**63 - 1:
+                fields[key] = count
+        break
+    return fields
+
+
 def _normalize_idempotency_key(value: str) -> str:
     if not isinstance(value, str) or _IDEMPOTENCY_KEY_PATTERN.fullmatch(value) is None:
         raise _error(
@@ -796,6 +819,15 @@ class JobStore:
                     raise _InvalidStoredJobError("failed job has no error")
             elif error is not None:
                 raise _InvalidStoredJobError("only failed jobs may persist an error")
+
+            # Identity is checked against the original spec above. Derive terminal
+            # telemetry from the existing artifact so older SQLite rows stay valid.
+            if (
+                state is JobState.COMPLETED
+                and spec.backend == "frax"
+                and spec.kind.value != "batch_retarget"
+            ):
+                summary.update(_frax_result_fields(artifacts))
 
             view = AgentJobView(
                 job_id=job_id,

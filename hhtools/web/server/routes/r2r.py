@@ -23,6 +23,7 @@ from hhtools.application.robots import (
     _require_newton_package,
 )
 from hhtools.application.state import Job, _snapshot_job_request
+from hhtools.contracts.execution import normalize_frax_contact_mode
 from hhtools.io.export_bundle import ensure_export_path, sanitize_export_stem
 from hhtools.services.routing import default_backend_for_motion, default_ik_backend
 from hhtools.web.server.r2r_runtime import (
@@ -236,6 +237,7 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             ik_iters = int(body.get("ik_iterations", 24))
             retarget_fps = _parse_optional_fps(body.get("retarget_fps"))
             frax_profile = _normalize_frax_profile(body.get("frax_profile"))
+            frax_contact_mode = normalize_frax_contact_mode(body.get("frax_contact_mode"))
             if "use_refined_object_poses" in body:
                 from hhtools.contracts.execution import parse_strict_bool
 
@@ -263,6 +265,17 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 raise ValueError(
                     f"frax_profile={frax_profile!r} requires backend='frax', got {backend!r}"
                 )
+            if frax_contact_mode is not None and backend != "frax":
+                raise ValueError(
+                    f"frax_contact_mode={frax_contact_mode!r} requires backend='frax', "
+                    f"got {backend!r}"
+                )
+            if (
+                frax_profile == "legacy"
+                and frax_contact_mode is not None
+                and frax_contact_mode != "off"
+            ):
+                raise ValueError("frax_contact_mode cannot be enabled when frax_profile is legacy")
             if use_refined_object_poses and backend != "frax":
                 raise ValueError(
                     f"use_refined_object_poses requires backend='frax', got {backend!r}"
@@ -280,6 +293,10 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             }
             if frax_profile is not None:
                 r2r_req["frax_profile"] = frax_profile
+            if frax_contact_mode is not None:
+                r2r_req["frax_contact_mode"] = frax_contact_mode
+            else:
+                r2r_req.pop("frax_contact_mode", None)
             if use_refined_object_poses:
                 r2r_req["use_refined_object_poses"] = True
             if window_repair:
@@ -321,16 +338,21 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             def _cb(done: int, total: int) -> None:
                 _r2r_retarget_progress_cb(job, backend, done=done, total=total)
 
+            r2r_kwargs: dict[str, object] = {
+                "calibrated_joint_q": calib,
+                "source_motion": motion,
+                "backend": backend,
+                "ik_iterations": ik_iters,
+                "progress_callback": _cb,
+                "frax_profile": frax_profile,
+                "window_repair": window_repair,
+            }
+            if frax_contact_mode is not None:
+                r2r_kwargs["frax_contact_mode"] = frax_contact_mode
             ret = r2r.retarget_robot_to_robot(
                 src,
                 tgt,
-                calibrated_joint_q=calib,
-                source_motion=motion,
-                backend=backend,
-                ik_iterations=ik_iters,
-                progress_callback=_cb,
-                frax_profile=frax_profile,
-                window_repair=window_repair,
+                **r2r_kwargs,
             )
             from hhtools.io.r2r_export_bundle import r2r_entry_has_scene
             from hhtools.io.r2r_scene import compute_r2r_target_scaled_scene
@@ -473,6 +495,8 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             }
             if frax_profile is not None:
                 job.result["frax_profile"] = frax_profile
+            if frax_contact_mode is not None:
+                job.result["frax_contact_mode"] = frax_contact_mode
             if effective_window_repair:
                 job.result["window_repair"] = True
             elif window_repair:
@@ -534,6 +558,11 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                     status_code=422,
                     detail="frax_profile requires backend='frax'",
                 )
+            if body.get("frax_contact_mode") is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="frax_contact_mode requires backend='frax'",
+                )
             if body.get("use_refined_object_poses"):
                 raise HTTPException(
                     status_code=422,
@@ -546,6 +575,8 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 )
         if body.get("frax_profile") is None:
             body.pop("frax_profile", None)
+        if body.get("frax_contact_mode") is None:
+            body.pop("frax_contact_mode", None)
         if not body.get("use_refined_object_poses"):
             body.pop("use_refined_object_poses", None)
         if not body.get("window_repair"):
@@ -629,6 +660,19 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             frax_profile = _normalize_frax_profile(request.get("frax_profile"))
         except ValueError as err:
             raise HTTPException(status_code=422, detail=str(err)) from err
+        try:
+            frax_contact_mode = normalize_frax_contact_mode(request.get("frax_contact_mode"))
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+        if (
+            frax_profile == "legacy"
+            and frax_contact_mode is not None
+            and frax_contact_mode != "off"
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="frax_contact_mode cannot be enabled when frax_profile is legacy",
+            )
         if "use_refined_object_poses" in request:
             from hhtools.contracts.execution import parse_strict_bool
 
@@ -660,6 +704,11 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                     status_code=422,
                     detail="frax_profile requires backend='frax'",
                 )
+            if frax_contact_mode is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="frax_contact_mode requires backend='frax'",
+                )
             if use_refined:
                 raise HTTPException(
                     status_code=422,
@@ -674,6 +723,10 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             request["frax_profile"] = frax_profile
         else:
             request.pop("frax_profile", None)
+        if frax_contact_mode is not None:
+            request["frax_contact_mode"] = frax_contact_mode
+        else:
+            request.pop("frax_contact_mode", None)
         if use_refined:
             request["use_refined_object_poses"] = True
         else:

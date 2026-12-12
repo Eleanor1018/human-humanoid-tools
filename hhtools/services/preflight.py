@@ -70,9 +70,16 @@ _PARAMETERS = frozenset(
         "retarget_fps",
         "foot_clamp_anti_penetration",
         "frax_profile",
+        "frax_contact_mode",
         "use_refined_object_poses",
         "hand_retarget_mode",
         "window_repair",
+    }
+)
+_SCENE_CATEGORIES = frozenset(
+    {
+        AssetCategory.TERRAIN_SCENE,
+        AssetCategory.OBJECT_INTERACTION,
     }
 )
 _ACTUATED_JOINT_TYPES = frozenset({"revolute", "continuous", "prismatic"})
@@ -372,6 +379,92 @@ def _positive_capability_limit(
     return value
 
 
+def _is_scene_motion(inspection: AssetInspection) -> bool:
+    """Return True when inspection indicates terrain or object scene content."""
+    return (
+        inspection.category in _SCENE_CATEGORIES
+        or inspection.has_terrain
+        or inspection.has_object
+    )
+
+
+def _contact_parameter(
+    parameters: Mapping[str, Any], backend_id: str, profile: str | None
+) -> str | None:
+    """Validate the shared H2R and R2R override before resolving robot settings."""
+    from hhtools.contracts.execution import normalize_frax_contact_mode
+
+    requested = parameters.get("frax_contact_mode")
+    if requested is None:
+        return None
+    try:
+        mode = normalize_frax_contact_mode(requested, allow_empty_as_none=False)
+    except ValueError:
+        _fail(
+            "INVALID_PARAMETER",
+            "frax_contact_mode must be one of off, support, or hierarchical.",
+            details={
+                "parameter": "frax_contact_mode",
+                "allowed": ["support", "off", "hierarchical"],
+            },
+        )
+    if backend_id != "frax":
+        _fail(
+            "INVALID_PARAMETER",
+            "frax_contact_mode is only supported by the FRAX backend.",
+            details={"parameter": "frax_contact_mode", "backend": backend_id},
+        )
+    if profile == "legacy" and mode != "off":
+        _fail(
+            "INVALID_PARAMETER",
+            "frax_contact_mode cannot be enabled when frax_profile is legacy.",
+            details={"parameter": "frax_contact_mode", "allowed": ["off"], "frax_profile": profile},
+        )
+    return mode
+
+
+def _resolve_frax_contact(
+    parameters: dict[str, Any], preset: RobotPreset, *, scene: bool
+) -> None:
+    """Freeze the robot-specific FRAX profile and contact mode before hashing a plan.
+
+    The configuration module is solver-free. This also catches a conflicting
+    robot.yaml override without starting JAX or loading the robot model.
+    """
+    from hhtools.retarget.frax_backend.config import frax_config_for_preset
+
+    overrides = {}
+    if "frax_profile" in parameters:
+        overrides["profile"] = parameters["frax_profile"]
+    if "frax_contact_mode" in parameters:
+        overrides["contact_mode"] = parameters["frax_contact_mode"]
+    try:
+        config = frax_config_for_preset(preset, **overrides)
+    except (TypeError, ValueError):
+        _fail(
+            "INVALID_PARAMETER",
+            "Incompatible FRAX settings. Check the robot preset and contact prerequisites.",
+            details={
+                "parameter": "frax_contact_mode",
+                "requires": ["emr", "floor", "points", "stance_contact"],
+                "robot_id": preset.name,
+            },
+        )
+    if scene and parameters.get("window_repair"):
+        _fail(
+            "INVALID_PARAMETER",
+            "Window repair requires flat FRAX motion.",
+            details={"parameter": "window_repair", "allowed": [False]},
+        )
+    if scene and config.contact_mode == "hierarchical":
+        _fail(
+            "INVALID_PARAMETER",
+            "Hierarchical contact requires flat motion. Use support or off for scenes.",
+            details={"parameter": "frax_contact_mode", "allowed": ["support", "off"]},
+        )
+    parameters.update(frax_profile=config.profile, frax_contact_mode=config.contact_mode)
+
+
 def _normalize_parameters(
     request: RetargetPreflightRequest,
     inspection: AssetInspection,
@@ -542,6 +635,20 @@ def _normalize_parameters(
             )
         frax_profile = norm_profile
 
+    frax_contact_mode = _contact_parameter(raw, backend.backend_id, frax_profile)
+    if frax_contact_mode == "hierarchical" and _is_scene_motion(inspection):
+        _fail(
+            "INVALID_PARAMETER",
+            "Hierarchical contact requires flat motion. Use support or off for scenes.",
+            details={
+                "parameter": "frax_contact_mode",
+                "allowed": ["support", "off"],
+                "category": inspection.category.value,
+                "has_object": inspection.has_object,
+                "has_terrain": inspection.has_terrain,
+            },
+        )
+
     use_refined_object_poses = raw.get("use_refined_object_poses", False)
     if not isinstance(use_refined_object_poses, bool):
         _fail(
@@ -606,6 +713,8 @@ def _normalize_parameters(
         normalized["ik_iterations"] = ik_iterations
     if frax_profile is not None:
         normalized["frax_profile"] = frax_profile
+    if frax_contact_mode is not None:
+        normalized["frax_contact_mode"] = frax_contact_mode
     if use_refined_object_poses:
         normalized["use_refined_object_poses"] = True
     if hand_retarget_mode is not None:
@@ -1598,6 +1707,12 @@ class PreflightService:
                 profile_source=profile_source,
                 default_human_height=human_height_default,
             )
+            if backend.backend_id == "frax":
+                _resolve_frax_contact(
+                    parameters,
+                    preset,
+                    scene=_is_scene_motion(motion_inspection),
+                )
             checks.append(
                 _check(
                     "PARAMETERS_VALID",

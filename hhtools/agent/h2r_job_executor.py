@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import math
+import numbers
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from hhtools.contracts import (
     JobSpecV2,
     OutputPolicy,
 )
+from hhtools.contracts.execution import normalize_frax_contact_mode, normalize_frax_profile
 from hhtools.services.artifacts import ArtifactStoreError
 from hhtools.services.assets import AssetServiceError
 from hhtools.services.execution import build_execution_provenance
@@ -94,6 +96,7 @@ class RunRetarget(Protocol):
         *,
         foot_clamp_anti_penetration: bool,
         frax_profile: str | None = None,
+        frax_contact_mode: str | None = None,
         hand_retarget_mode: str | None = None,
         window_repair: bool = False,
     ) -> Any: ...
@@ -403,6 +406,98 @@ def _is_cuda_oom(error: BaseException) -> bool:
     return "out of memory" in message and ("cuda" in message or "gpu" in message)
 
 
+def _non_negative_int(value: Any) -> int | None:
+    """Return a plain non-negative Python int for finite integral telemetry counters."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, numbers.Integral):
+        number = int(value)
+        return number if number >= 0 else None
+    if isinstance(value, numbers.Real):
+        number_f = float(value)
+        if math.isfinite(number_f) and number_f >= 0.0 and number_f.is_integer():
+            return int(number_f)
+    return None
+
+
+def _extract_frax_telemetry(
+    retargeted: Any,
+    *,
+    backend: str,
+    requested_frax_profile: str | None = None,
+    requested_frax_contact_mode: str | None = None,
+    use_refined_object_poses: bool = False,
+    hand_retarget_mode: str | None = None,
+) -> dict[str, Any]:
+    """Collect bounded JSON-safe FRAX/EMR telemetry from solver metadata and request params.
+
+    Prefers effective ``profile`` and ``contact_mode`` from ``retargeted.meta['frax']`` even when
+    the request omitted them, falling back to explicit request values when solver metadata is
+    unavailable.
+    """
+    telemetry: dict[str, Any] = {}
+    ret_meta = getattr(retargeted, "meta", None)
+    if not isinstance(ret_meta, Mapping):
+        ret_meta = getattr(retargeted, "metadata", None)
+    raw_frax_meta = ret_meta.get("frax") if isinstance(ret_meta, Mapping) else None
+    frax_meta = raw_frax_meta if isinstance(raw_frax_meta, Mapping) else None
+
+    effective_profile: str | None = None
+    effective_contact_mode: str | None = None
+    if backend == "frax" and frax_meta is not None:
+        raw_profile = frax_meta.get("profile")
+        if isinstance(raw_profile, str):
+            try:
+                effective_profile = normalize_frax_profile(
+                    raw_profile, allow_empty_as_none=False
+                )
+            except ValueError:
+                effective_profile = None
+        raw_contact_mode = frax_meta.get("contact_mode")
+        if isinstance(raw_contact_mode, str):
+            try:
+                effective_contact_mode = normalize_frax_contact_mode(
+                    raw_contact_mode, allow_empty_as_none=False
+                )
+            except ValueError:
+                effective_contact_mode = None
+
+    if effective_profile is None and requested_frax_profile is not None:
+        effective_profile = requested_frax_profile
+    if effective_contact_mode is None and requested_frax_contact_mode is not None:
+        effective_contact_mode = requested_frax_contact_mode
+
+    if effective_profile is not None:
+        telemetry["frax_profile"] = effective_profile
+    if effective_contact_mode is not None:
+        telemetry["frax_contact_mode"] = effective_contact_mode
+    if use_refined_object_poses:
+        telemetry["use_refined_object_poses"] = True
+    if hand_retarget_mode is not None:
+        telemetry["hand_retarget_mode"] = hand_retarget_mode
+
+    wr_meta = (
+        ret_meta.get("window_repair")
+        if isinstance(ret_meta, Mapping) and isinstance(ret_meta.get("window_repair"), Mapping)
+        else (frax_meta.get("window_repair") if frax_meta is not None else None)
+    )
+    if (
+        isinstance(wr_meta, Mapping)
+        and bool(wr_meta.get("enabled"))
+        and not wr_meta.get("skipped_reason")
+    ):
+        telemetry["window_repair"] = True
+
+    if backend == "frax" and frax_meta is not None:
+        for counter_key in ("qp_hierarchy_attempts", "qp_hierarchy_fallbacks"):
+            if counter_key in frax_meta:
+                count = _non_negative_int(frax_meta[counter_key])
+                if count is not None:
+                    telemetry[counter_key] = count
+
+    return telemetry
+
+
 class H2RJobExecutor:
     """Map an exact JobSpec v2 onto the already-working H2R call chain."""
 
@@ -448,6 +543,20 @@ class H2RJobExecutor:
                         "output_format": parameters.output_format,
                     },
                 )
+            if parameters.frax_contact_mode == "hierarchical" and resolved.category in {
+                AssetCategory.OBJECT_INTERACTION,
+                AssetCategory.TERRAIN_SCENE,
+            }:
+                raise _execution_error(
+                    "INVALID_PARAMETER",
+                    "frax_contact_mode='hierarchical' is flat-only and not supported for scene "
+                    "motions.",
+                    stage=ErrorStage.PREFLIGHT,
+                    details={
+                        "parameter": "frax_contact_mode",
+                        "category": resolved.category.value,
+                    },
+                )
 
             stage = "load_input"
             motion = self._bindings.load_motion(resolved)
@@ -462,6 +571,17 @@ class H2RJobExecutor:
                 parameters.retarget_fps,
             )
             context.raise_if_cancelled()
+            has_scene = bool(
+                getattr(motion, "terrain", None) is not None or getattr(motion, "objects", ())
+            )
+            if parameters.frax_contact_mode == "hierarchical" and has_scene:
+                raise _execution_error(
+                    "INVALID_PARAMETER",
+                    "frax_contact_mode='hierarchical' is flat-only and not supported for scene "
+                    "motions.",
+                    stage=ErrorStage.PREFLIGHT,
+                    details={"parameter": "frax_contact_mode"},
+                )
 
             stage = "load_robot"
             model = self._bindings.get_robot_model(spec)
@@ -485,6 +605,8 @@ class H2RJobExecutor:
             retarget_extra: dict[str, Any] = {}
             if parameters.frax_profile is not None:
                 retarget_extra["frax_profile"] = parameters.frax_profile
+            if parameters.frax_contact_mode is not None:
+                retarget_extra["frax_contact_mode"] = parameters.frax_contact_mode
             if parameters.hand_retarget_mode is not None:
                 retarget_extra["hand_retarget_mode"] = parameters.hand_retarget_mode
             if parameters.window_repair:
@@ -537,28 +659,14 @@ class H2RJobExecutor:
                 **preview_extra,
             )
             context.raise_if_cancelled()
-            emr_meta: dict[str, Any] = {}
-            if parameters.frax_profile is not None:
-                emr_meta["frax_profile"] = parameters.frax_profile
-            if parameters.use_refined_object_poses:
-                emr_meta["use_refined_object_poses"] = True
-            if parameters.hand_retarget_mode is not None:
-                emr_meta["hand_retarget_mode"] = parameters.hand_retarget_mode
-            ret_meta = getattr(retargeted, "meta", None)
-            if not isinstance(ret_meta, dict):
-                ret_meta = getattr(retargeted, "metadata", None)
-            frax_meta = ret_meta.get("frax") if isinstance(ret_meta, dict) else None
-            wr_meta = (
-                ret_meta.get("window_repair")
-                if isinstance(ret_meta, dict) and isinstance(ret_meta.get("window_repair"), dict)
-                else (frax_meta.get("window_repair") if isinstance(frax_meta, dict) else None)
+            emr_meta = _extract_frax_telemetry(
+                retargeted,
+                backend=spec.backend,
+                requested_frax_profile=parameters.frax_profile,
+                requested_frax_contact_mode=parameters.frax_contact_mode,
+                use_refined_object_poses=bool(parameters.use_refined_object_poses),
+                hand_retarget_mode=parameters.hand_retarget_mode,
             )
-            if (
-                isinstance(wr_meta, dict)
-                and bool(wr_meta.get("enabled"))
-                and not wr_meta.get("skipped_reason")
-            ):
-                emr_meta["window_repair"] = True
             context.publish_json(
                 kind="preview",
                 document=dict(preview.document),
@@ -648,9 +756,6 @@ class H2RJobExecutor:
             context.raise_if_cancelled()
 
             outcome, evaluation_summary, metrics, checks = _quality_verdict(preview.diagnostics)
-            has_scene = bool(
-                getattr(motion, "terrain", None) is not None or getattr(motion, "objects", ())
-            )
             return JobExecutionResult(
                 outcome=outcome,
                 summary={

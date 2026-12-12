@@ -91,6 +91,15 @@ def normalize_job_spec(payload: Any) -> dict[str, Any]:
             norm_request["frax_profile"] = norm_prof
         else:
             norm_request.pop("frax_profile", None)
+    if norm_request.get("frax_contact_mode") is not None:
+        from .execution import normalize_frax_contact_mode
+
+        try:
+            norm_request["frax_contact_mode"] = normalize_frax_contact_mode(
+                norm_request["frax_contact_mode"]
+            )
+        except ValueError as err:
+            raise JobSpecError(str(err)) from err
     if "use_refined_object_poses" in norm_request:
         from .execution import parse_strict_bool
 
@@ -129,6 +138,8 @@ def normalize_job_spec(payload: Any) -> dict[str, Any]:
         eff_backend = raw_backend.strip().lower()
         norm_request["backend"] = eff_backend
         if eff_backend != "frax":
+            if norm_request.get("frax_contact_mode") is not None:
+                raise JobSpecError("frax_contact_mode 仅适用于 FRAX 后端。")
             if norm_request.get("frax_profile") is not None:
                 raise JobSpecError("frax_profile 仅适用于 FRAX 后端。")
             if norm_request.get("use_refined_object_poses") is True:

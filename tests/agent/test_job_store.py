@@ -1305,3 +1305,32 @@ def test_initialize_sqlite_wal_rejects_vfs_that_refuses_wal(tmp_path: Path) -> N
             lambda conn: conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)"),
             max_attempts=2,
         )
+
+
+def test_frax_summary_projects_only_valid_solver_values() -> None:
+    from hhtools.services.job_store import _frax_result_fields
+
+    artifact = _artifact(
+        "job:frax",
+        1,
+        metadata={
+            "frax_profile": "emr",
+            "frax_contact_mode": "hierarchical",
+            "qp_hierarchy_attempts": 12,
+            "qp_hierarchy_fallbacks": 0,
+            "debug_path": "/private/demo",
+        },
+    ).model_copy(update={"kind": "preview"})
+    assert _frax_result_fields([artifact]) == {
+        "frax_profile": "emr",
+        "frax_contact_mode": "hierarchical",
+        "qp_hierarchy_attempts": 12,
+        "qp_hierarchy_fallbacks": 0,
+    }
+    invalid = artifact.model_copy(update={"metadata": {
+        "frax_profile": "/private/demo",
+        "frax_contact_mode": ["off"],
+        "qp_hierarchy_attempts": -3,
+        "qp_hierarchy_fallbacks": True,
+    }})
+    assert _frax_result_fields([invalid]) == {}

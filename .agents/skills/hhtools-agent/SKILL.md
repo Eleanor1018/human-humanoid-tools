@@ -65,6 +65,11 @@ token.
    `run_mode: smoke` in `request.parameters`, use the currently supported
    `output_policy: create_new`, and include the registered motion and robot asset IDs. Other
    output policies are rejected in this phase.
+   For FRAX H2R and R2R, inspect `limits.frax_contact_mode`. Omit contact options to
+   inherit the target preset (normally `emr` and `support`). Use `parameters.frax_contact_mode`
+   for explicit `off`, `support` or flat-only `hierarchical`. Legacy requires `off`. Check
+   `plan.parameters` for the resolved profile and mode before submission and compare
+   them with the result summary. Keep these fields off non-FRAX requests.
 4. Branch on the preflight `status`.
    - `ready`: retain the returned immutable smoke `plan_id` and continue.
    - `human_action_required` with `CALIBRATION_REQUIRED`: when calibration capabilities are

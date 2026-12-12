@@ -157,6 +157,13 @@ def test_capabilities_normalize_live_scheduler_and_available_gpu_backends(
         "terrain_scene",
     ]
     assert frax.features["scene_geometry"] is True
+    assert frax.features["sole_contact"] is True
+    assert frax.limits["frax_profile_default"] == "emr"
+    contact = frax.limits["frax_contact_mode"]
+    assert contact["emr_default"] == "support"
+    assert set(contact["flat"]) == {"off", "support", "hierarchical"}
+    assert set(contact["scene"]) == {"off", "support"}
+    assert contact["legacy"] == ["off"]
     newton = next(backend for backend in response.backends if backend.backend_id == "newton")
     assert [category.value for category in newton.supported_categories] == [
         "plain_motion",

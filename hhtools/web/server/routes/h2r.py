@@ -24,6 +24,7 @@ from hhtools.application.retarget import (
     _retarget_single,
 )
 from hhtools.application.state import Job, _snapshot_job_request
+from hhtools.contracts.execution import normalize_frax_contact_mode
 from hhtools.io.export_bundle import ensure_export_path, sanitize_export_stem
 from hhtools.services.routing import default_backend_for_motion, motion_has_scene
 from hhtools.web.server.requests import HumanRetargetRequest
@@ -352,6 +353,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
             ik_iters = int(body.get("ik_iterations", 24))
             foot_clamp_anti_penetration = bool(body.get("foot_clamp_anti_penetration", False))
             frax_profile = _normalize_frax_profile(body.get("frax_profile"))
+            frax_contact_mode = normalize_frax_contact_mode(body.get("frax_contact_mode"))
             hand_retarget_mode = _normalize_hand_retarget_mode(body.get("hand_retarget_mode"))
             if "use_refined_object_poses" in body:
                 from hhtools.contracts.execution import parse_strict_bool
@@ -384,6 +386,11 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                     raise ValueError(
                         f"frax_profile={frax_profile!r} requires backend='frax', got {backend!r}"
                     )
+                if frax_contact_mode is not None:
+                    raise ValueError(
+                        f"frax_contact_mode={frax_contact_mode!r} requires backend='frax', "
+                        f"got {backend!r}"
+                    )
                 if use_refined_object_poses:
                     raise ValueError(
                         f"use_refined_object_poses requires backend='frax', got {backend!r}"
@@ -395,6 +402,12 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                     )
                 if window_repair:
                     raise ValueError(f"window_repair requires backend='frax', got {backend!r}")
+            if (
+                frax_profile == "legacy"
+                and frax_contact_mode is not None
+                and frax_contact_mode != "off"
+            ):
+                raise ValueError("frax_contact_mode cannot be enabled when frax_profile is legacy")
             source_entry = rec.get("library_entry")
             snap_req = {
                 **job.request,
@@ -411,6 +424,10 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
             }
             if frax_profile is not None:
                 snap_req["frax_profile"] = frax_profile
+            if frax_contact_mode is not None:
+                snap_req["frax_contact_mode"] = frax_contact_mode
+            else:
+                snap_req.pop("frax_contact_mode", None)
             if use_refined_object_poses:
                 snap_req["use_refined_object_poses"] = True
             if hand_retarget_mode is not None:
@@ -426,6 +443,15 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 from hhtools.robot.loader import ensure_mujoco_model
 
                 ensure_mujoco_model(model)
+            retarget_kwargs: dict[str, object] = {
+                "state": state,
+                "foot_clamp_anti_penetration": foot_clamp_anti_penetration,
+                "frax_profile": frax_profile,
+                "hand_retarget_mode": hand_retarget_mode,
+                "window_repair": window_repair,
+            }
+            if frax_contact_mode is not None:
+                retarget_kwargs["frax_contact_mode"] = frax_contact_mode
             ret = _retarget_single(
                 model,
                 robot,
@@ -436,11 +462,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 human_height,
                 limit_frames,
                 job,
-                state=state,
-                foot_clamp_anti_penetration=foot_clamp_anti_penetration,
-                frax_profile=frax_profile,
-                hand_retarget_mode=hand_retarget_mode,
-                window_repair=window_repair,
+                **retarget_kwargs,
             )
             traj, scaled, diagnostics, scaled_scene = _build_h2r_result_preview_bundle(
                 model,
@@ -527,6 +549,8 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
             }
             if frax_profile is not None:
                 job.result["frax_profile"] = frax_profile
+            if frax_contact_mode is not None:
+                job.result["frax_contact_mode"] = frax_contact_mode
             if hand_retarget_mode is not None:
                 job.result["hand_retarget_mode"] = hand_retarget_mode
             frax_meta = ret_meta.get("frax") if isinstance(ret_meta, dict) else None
@@ -586,6 +610,11 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                     status_code=422,
                     detail="frax_profile requires backend='frax'",
                 )
+            if body.get("frax_contact_mode") is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="frax_contact_mode requires backend='frax'",
+                )
             if body.get("use_refined_object_poses"):
                 raise HTTPException(
                     status_code=422,
@@ -603,6 +632,8 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 )
         if body.get("frax_profile") is None:
             body.pop("frax_profile", None)
+        if body.get("frax_contact_mode") is None:
+            body.pop("frax_contact_mode", None)
         if not body.get("use_refined_object_poses"):
             body.pop("use_refined_object_poses", None)
         if body.get("hand_retarget_mode") is None:

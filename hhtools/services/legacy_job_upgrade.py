@@ -87,6 +87,7 @@ _REQUEST_FIELDS = frozenset(
         "retarget_fps",
         "foot_clamp_anti_penetration",
         "frax_profile",
+        "frax_contact_mode",
         "use_refined_object_poses",
         "hand_retarget_mode",
         "window_repair",
@@ -775,6 +776,19 @@ def _parameters(
             )
         if norm_profile is not None:
             parameters["frax_profile"] = norm_profile
+    if request.get("frax_contact_mode") is not None:
+        from hhtools.contracts.execution import normalize_frax_contact_mode
+
+        try:
+            mode = normalize_frax_contact_mode(request["frax_contact_mode"])
+        except ValueError as err:
+            raise _invalid(str(err), field="frax_contact_mode") from err
+        if enforce_backend_options and backend != "frax":
+            raise _invalid(
+                "frax_contact_mode is only supported by the FRAX backend.",
+                field="frax_contact_mode",
+            )
+        parameters["frax_contact_mode"] = mode
     if "use_refined_object_poses" in request:
         use_refined = request["use_refined_object_poses"]
         if not isinstance(use_refined, bool):
