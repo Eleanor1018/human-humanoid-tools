@@ -68,6 +68,54 @@ administrators may opt into positive `--max-batch-items` and
 `--max-batch-total-frames` values. Web, desktop-sidecar, and MCP startup all load the same
 persisted setting fields unless an explicit CLI or environment value overrides them.
 
+## FRAX contact and the local TUI
+
+Start with MCP `get_capabilities` or `hhtools agent capabilities`. On the FRAX backend,
+inspect `features.sole_contact`, `limits.frax_profile_default` and
+`limits.frax_contact_mode`. An unconfigured FRAX robot uses EMR with single-QP
+sole support. Window repair is off by default. Explicit options override robot settings.
+
+For H2R use `preflight_retarget` or `hhtools agent preflight retarget --request request.json`.
+For scene-free R2R use `preflight_r2r` or `hhtools agent preflight r2r --request request.json`.
+Supply the registered asset identities as described below. To inherit the robot settings,
+set `backend` to `frax` and pass only `{"run_mode":"smoke"}` in `parameters`. For a
+reproducible baseline with the new constraints explicitly disabled, use this parameter object.
+
+```json
+{"run_mode":"smoke","frax_profile":"emr","frax_contact_mode":"off"}
+```
+
+| Profile | Plain motion | Scene motion |
+|---|---|---|
+| `emr` | `support` (default), `off`, `hierarchical` | `support` (default), `off` |
+| `legacy` | `off` | `off` |
+
+Sole support needs stance detection and the point floor model. Disabling a prerequisite
+turns off inherited support. Explicit incompatible requests fail validation. Omit these
+parameters on non-FRAX backends. For each ready plan, read `plan.parameters.frax_profile`
+and `plan.parameters.frax_contact_mode` before submitting the plan ID. A change in the
+resolved contact mode changes the plan ID. For batches inspect the individual child plans.
+The result summary records those keys from solver metadata when available and falls back
+to the requested settings. Look for `qp_hierarchy_attempts` and `qp_hierarchy_fallbacks`
+when the solver reports them. Geometric proximity alone does not establish load bearing.
+
+For local H2R, `hhtools tui` interactively selects input, robot, calibration, output,
+motion type, contact mode and window repair. Review the command before confirming.
+A non-interactive preview needs no service and writes no trajectory.
+
+```bash
+hhtools tui --input clip.bvh --robot g1_29dof --output result.npz \
+  --limit-frames 30 --dry-run --json
+```
+
+Inspect `calibration_found`, `detected_scene`, `frax_profile`, `frax_contact_mode`,
+`warnings` and `overwrite_targets`. The preview contains local paths and an argument
+array for the CLI. Managed clients should use an immutable Agent plan for execution.
+The TUI mode controls option validation. Actual scene routing follows the loaded motion.
+When the form rejects an option combination, JSON mode exits with code 2 and returns
+`kind: hhtools_tui_error` with `error.code` and `error.message`. Check the process exit
+code first, since command-line parsing can fail before the form runs.
+
 ## Safe H2R, R2R, and Batch workflows
 
 For a new run, discover capabilities and inspect every input. H2R binds one motion and one robot;

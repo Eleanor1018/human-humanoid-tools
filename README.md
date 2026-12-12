@@ -25,7 +25,7 @@
 
 | Workflow | How it works |
 |----------|--------------|
-| **Motion&nbsp;→&nbsp;Robot** | Load a clip → pick a pre-calibrated robot → retarget → export. Uses **FRAX (EMR profile)** by default with analytical capsule/SDF collision barriers, `--window-repair` pop elimination, terrain & object (HOI/HSI) solving, and dexterous hands; legacy FRAX, Newton IK, and the MPC-SQP interaction mesh remain available. |
+| **Motion&nbsp;→&nbsp;Robot** | Load a clip → pick a pre-calibrated robot → retarget → export. Uses **FRAX (EMR with sole support)** by default with analytical capsule/SDF collision barriers, `--window-repair` pop elimination, terrain & object (HOI/HSI) solving, and dexterous hands; legacy FRAX, Newton IK, and the MPC-SQP interaction mesh remain available. |
 | **Robot&nbsp;→&nbsp;Robot** | Retarget existing robot trajectories (CSV, PKL, IsaacLab NPZ) onto a new URDF, including refined object tracks for interaction clips. |
 | **Real-time&nbsp;Teleop** | Stream live human poses over `hhtools teleop` or `/ws/teleop` with sub-millisecond causal differential IK and optional dexterous hands. |
 | **Video&nbsp;→&nbsp;Motion** | Run official [GVHMR](docs/gvhmr.md) on a video and add the result to your Motion Library (optional, needs CUDA). |
@@ -71,6 +71,7 @@ All of them share the same motion, robot, and retargeting core.
 | **Desktop&nbsp;app** | Getting started, no terminal needed | Application menu or `hhtools-desktop` |
 | **WebUI** | Interactive work on a workstation or server | `uv run hhtools web` |
 | **CLI** | Large datasets, SSH, and scripts | `uv run hhtools ...` |
+| **Terminal** | Preview and run local H2R with contact controls | [`hhtools tui`](docs/agent.md#frax-contact-and-the-local-tui) |
 | **Agent** | Scripted H2R, scene-free R2R, and batch jobs (a subset of the WebUI) | [`hhtools agent` / `hhtools-mcp`](docs/agent.md) |
 
 ## Documentation
