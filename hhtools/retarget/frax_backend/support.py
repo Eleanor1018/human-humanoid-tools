@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 hhtools contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Flat-ground foot support contact inequality constraints for FRAX/EMR.
+"""Flat-ground and terrain foot support contact inequality constraints for FRAX/EMR.
 
 Provides :class:`SupportContactConstraint`, a fixed-shape, JAX-jittable,
 FK-sharing ``frax.ik.InequalityConstraint`` that adds per-foot upper normal
@@ -97,6 +97,28 @@ def _primary_joint_index(j_arr: NDArray[np.int64]) -> int:
     return int(vals[order[0]])
 
 
+def _terrain_clearance(points: jax.Array, grid: Mapping) -> tuple[jax.Array, jax.Array]:
+    """Sample the same discrete tread tops as TerrainGrid._nodes, never a riser average."""
+    xy = (points[:, :2] - grid["origin"]) * grid["inv_dx"]
+    heights = jnp.asarray(grid["heights"])
+    shape = jnp.asarray(heights.shape)
+    on_grid = jnp.all((xy >= -0.5) & (xy <= shape - 0.5), axis=1)
+    cell = jnp.clip(jnp.rint(xy).astype(jnp.int32), 0, shape - 1)
+    surface_z = heights[cell[:, 0], cell[:, 1]]
+    valid = on_grid & jnp.isfinite(surface_z)
+    return jnp.where(valid, points[:, 2] - surface_z, 1e3), valid
+
+
+def _contact_basis(normal: jax.Array) -> jax.Array:
+    """Return two tangent rows and the upward unit normal of the supporting tread."""
+    up = jnp.asarray([0.0, 0.0, 1.0], dtype=normal.dtype)
+    n = jnp.where(jnp.all(jnp.isfinite(normal)) & (normal[2] > 0.5), normal, up)
+    n = n / jnp.linalg.norm(n)
+    tangent = jnp.stack([n[2], jnp.zeros_like(n[2]), -n[0]])
+    tangent = tangent / jnp.linalg.norm(tangent)
+    return jnp.stack([tangent, jnp.cross(n, tangent), n])
+
+
 def foot_forward(robot: Any, feet_support: Sequence, axis: str | None) -> NDArray | None:
     """Convert the configured heading to each proxy joint frame at rest."""
     world = {
@@ -150,6 +172,7 @@ class SupportContactConstraint(InequalityConstraint):
         side_indices: Sequence[int] | None = None,
         gain: float = 10.0,
         floor_z: float = 0.0,
+        terrain: bool = False,
         scale_sq: float = 1.0,
         band: float = DEFAULT_CONTACT_BAND_M,
         tangent_speed: float = DEFAULT_TANGENT_SPEED_MPS,
@@ -170,6 +193,7 @@ class SupportContactConstraint(InequalityConstraint):
         dt_key: str = "dt",
     ) -> None:
         self.robot = robot
+        self.terrain = terrain
         j_list: list[NDArray[np.int64]] = []
         p_list: list[NDArray[np.float64]] = []
         for entry in feet_support:
@@ -405,6 +429,13 @@ class SupportContactConstraint(InequalityConstraint):
         r = jnp.einsum("kab,kb->ka", tfs[:, :3, :3], pts)
         world_pts = tfs[:, :3, 3] + r
         z = world_pts[:, 2]
+        if self.terrain:
+            if not isinstance(ref, Mapping) or "terrain" not in ref:
+                raise ValueError("terrain support requires a terrain grid in the reference")
+            z, valid = _terrain_clearance(world_pts, ref["terrain"])
+            active = jnp.stack([jnp.any(valid[a:b]) for a, b in self.slices])
+            w_norm = jnp.where(active, w_norm, 0.0)
+            w_tan = jnp.where(active, w_tan, 0.0)
         jac_all = point_jacobians(jv[self.joint_idx], jw[self.joint_idx], r)
 
         floor_z = jnp.asarray(self.floor_z, dtype=dtype)
@@ -463,8 +494,14 @@ class SupportContactConstraint(InequalityConstraint):
                 score = score + dir_bias * horiz_conf * span_conf * dir_pref * near_gate
 
             weights = jax.nn.softmax(score)
-            gaps.append(jnp.sum(weights * z_f) - floor_z)
-            jacs.append(jnp.einsum("k,kdv->dv", weights, jac_f))
+            gap = jnp.sum(weights * z_f) - floor_z
+            jac = jnp.einsum("k,kdv->dv", weights, jac_f)
+            if self.terrain and "sole_target_normal" in ref:
+                basis = _contact_basis(ref["sole_target_normal"][self.side_indices[f]])
+                gap = gap * basis[2, 2]
+                jac = basis @ jac
+            gaps.append(gap)
+            jacs.append(jac)
 
         return jnp.stack(gaps, axis=0), jnp.stack(jacs, axis=0), w_norm, w_tan
 

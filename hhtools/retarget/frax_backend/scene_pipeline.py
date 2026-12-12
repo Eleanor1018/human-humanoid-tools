@@ -826,6 +826,45 @@ def _foot_sticking_schedule(
     return planted, speed_cap
 
 
+_SUPPORT_MODE_SWING = 0
+_SUPPORT_MODE_UNKNOWN_CONTACT = 4
+_DEFAULT_SUPPORT_BAND_M = 0.002
+_SUPPORT_SLIP_TOL_MPS = 0.05
+
+
+def _resolved_contact_mode(frax_config: Any) -> str:
+    """Return normalized ``frax_config.contact_mode`` (defaulting to ``'off'``)."""
+    raw = getattr(frax_config, "contact_mode", "off")
+    if raw is None:
+        return "off"
+    if not isinstance(raw, str):
+        raise ValueError(f"frax_config.contact_mode must be a string, got {raw!r}")
+    return raw.strip().lower()
+
+
+def _validate_scene_contact_mode(frax_config: Any, scene_config: FraxSceneConfig) -> str:
+    """Validate scene-pipeline ``contact_mode`` and reject unsupported combinations."""
+    mode = _resolved_contact_mode(frax_config)
+    if mode == "off":
+        return "off"
+    if mode == "hierarchical":
+        raise ValueError(
+            "contact_mode='hierarchical' is not supported for scene retargeting "
+            "(FraxScenePipeline); use contact_mode='support' or 'off'"
+        )
+    if mode != "support":
+        raise ValueError(
+            f"unsupported contact_mode {mode!r} for FraxScenePipeline; expected 'off' or 'support'"
+        )
+    if scene_config.foot_anti_slip_mode != "no_slip":
+        raise ValueError(
+            "contact_mode='support' in FraxScenePipeline requires "
+            "scene_config.foot_anti_slip_mode='no_slip' "
+            f"(got {scene_config.foot_anti_slip_mode!r})"
+        )
+    return "support"
+
+
 def _terrain_stance_mask(
     target_pos: NDArray[np.float64],
     fps: float,
@@ -835,6 +874,9 @@ def _terrain_stance_mask(
     velocity_threshold: float,
     max_vz_mps: float = 0.15,
     clearance_tol_m: float = 0.08,
+    strict_support: bool = False,
+    max_below_m: float | None = None,
+    valid_bounds: tuple[NDArray[np.float64], tuple[int, int], float] | None = None,
 ) -> NDArray[np.bool_]:
     """Terrain- and altitude-aware stance mask for ``NoSlipTask`` and ``SoleTerrainNormalTask``.
 
@@ -844,6 +886,12 @@ def _terrain_stance_mask(
     2. Vertical speed ``|v_z| <= max_vz_mps`` (rejects vertical ascent/descent).
     3. Target altitude near the local terrain/ground surface:
        ``target_z - surface_z(target_xy) <= ankle_rest_height + clearance_tol_m``.
+
+    When ``strict_support=True`` (used by ``contact_mode='support'``), additionally:
+    - Rejects source foot heights well below the surface (``dz < -max_below_m``).
+    - Rejects off-grid positions (and positions outside ``valid_bounds`` when given).
+    - Disables the neighbor-patch height shortcut and requires local 2-D tread support
+      around the center column so feet hovering beside or on steep risers never attach.
     """
     t_len, n_feet = int(target_pos.shape[0]), int(target_pos.shape[1])
     if t_len == 0 or n_feet == 0:
@@ -866,6 +914,46 @@ def _terrain_stance_mask(
 
     rest_h = np.asarray(ankle_rest_heights, dtype=np.float64).reshape(1, n_feet)
     sole_z = target_pos[:, :, 2] - rest_h
+    if strict_support:
+        below_tol = float(clearance_tol_m) if max_below_m is None else float(max_below_m)
+        finite = np.all(np.isfinite(target_pos), axis=-1)
+        if grid is not None:
+            nx, ny = int(grid.heights.shape[0]), int(grid.heights.shape[1])
+            # Allow flat treads and walkable ramps up to ~40 deg; reject steep risers/1-cell walls.
+            tread_band = max(0.005, float(grid.dx) * math.tan(math.radians(40.0)))
+            near_surface = np.zeros((t_len, n_feet), dtype=bool)
+            for f in range(n_feet):
+                xy_f = np.where(np.isfinite(target_pos[:, f, :2]), target_pos[:, f, :2], 0.0)
+                i0, j0, on_grid = grid._nodes(xy_f)
+                if valid_bounds is not None:
+                    min_xy, shape_xy, dx_real = valid_bounds
+                    f_real = (xy_f - np.asarray(min_xy, dtype=np.float64)) / float(dx_real)
+                    on_grid = on_grid & np.all(
+                        (f_real >= -0.5) & (f_real <= np.asarray(shape_xy, dtype=np.float64) - 0.5),
+                        axis=-1,
+                    )
+                center_z = grid.heights[i0, j0]
+                dz = sole_z[:, f] - center_z
+                in_band = (dz >= -below_tol) & (dz <= float(clearance_tol_m))
+                im = np.maximum(i0 - 1, 0)
+                ip = np.minimum(i0 + 1, nx - 1)
+                jm = np.maximum(j0 - 1, 0)
+                jp = np.minimum(j0 + 1, ny - 1)
+                x_ok = (
+                    (nx == 1)
+                    | ((im != i0) & (np.abs(grid.heights[im, j0] - center_z) <= tread_band))
+                    | ((ip != i0) & (np.abs(grid.heights[ip, j0] - center_z) <= tread_band))
+                )
+                y_ok = (
+                    (ny == 1)
+                    | ((jm != j0) & (np.abs(grid.heights[i0, jm] - center_z) <= tread_band))
+                    | ((jp != j0) & (np.abs(grid.heights[i0, jp] - center_z) <= tread_band))
+                )
+                near_surface[:, f] = finite[:, f] & on_grid & in_band & x_ok & y_ok
+        else:
+            near_surface = finite & (sole_z >= -below_tol) & (sole_z <= float(clearance_tol_m))
+        return (speed_xy <= xy_thresh_mps) & (speed_z <= float(max_vz_mps)) & near_surface
+
     if grid is not None:
         nx, ny = int(grid.heights.shape[0]), int(grid.heights.shape[1])
         r_cells = max(1, min(3, int(math.ceil(0.06 / max(float(grid.dx), 1e-4)))))
@@ -888,6 +976,53 @@ def _terrain_stance_mask(
     else:
         near_surface = sole_z <= float(clearance_tol_m)
     return (speed_xy <= xy_thresh_mps) & (speed_z <= float(max_vz_mps)) & near_surface
+
+
+def _support_contact_guard_gaps(
+    sup_pts: NDArray[np.float64],
+    slices: tuple[tuple[int, int], ...],
+    stance_mask: NDArray[np.bool_],
+    fps: float,
+    *,
+    grid: Any | None,
+    surface_margin: float,
+    band_m: float,
+) -> NDArray[np.float64]:
+    """Per-point lower-bound and distinct per-foot stance upper-bound / slip gaps.
+
+    Negative values indicate a violation relative to ``surface + surface_margin``
+    (penetration, stance float beyond ``band_m``, or consecutive-stance sole slip).
+    Swing frames receive ``+inf`` on upper-bound and slip columns so lift-off is unconstrained.
+    """
+    t_len = int(sup_pts.shape[0])
+    n_feet = len(slices)
+    if t_len == 0 or n_feet == 0:
+        return np.zeros((t_len, 0), dtype=np.float64)
+    surf_z = grid.column_height_at(sup_pts[..., :2]) if grid is not None else 0.0
+    d = sup_pts[..., 2] - surf_z - float(surface_margin)  # (T, M); negative = penetrates
+    parts: list[NDArray[np.float64]] = [d]
+
+    upper = np.full((t_len, n_feet), np.inf, dtype=np.float64)
+    for f, (s0, s1) in enumerate(slices):
+        d_min_f = np.min(d[:, s0:s1], axis=1)
+        upper[:, f] = np.where(stance_mask[:, f], float(band_m) - d_min_f, np.inf)
+    parts.append(upper)
+
+    if t_len >= 2:
+        slip_tol_m = _SUPPORT_SLIP_TOL_MPS / max(float(fps), 1e-6)
+        s_in = np.full((t_len, n_feet), np.inf, dtype=np.float64)
+        s_out = np.full((t_len, n_feet), np.inf, dtype=np.float64)
+        for f, (s0, s1) in enumerate(slices):
+            both = stance_mask[:-1, f] & stance_mask[1:, f]
+            if np.any(both):
+                pts_xy = sup_pts[:, s0:s1, :2]
+                step_xy = np.linalg.norm(pts_xy[1:] - pts_xy[:-1], axis=-1).min(axis=1)
+                margin_s = np.where(both, slip_tol_m - step_xy, np.inf)
+                s_in[1:, f] = margin_s
+                s_out[:-1, f] = margin_s
+        parts.append(s_in)
+        parts.append(s_out)
+    return np.concatenate(parts, axis=1)
 
 
 def _converge_first_frame(solver: DiffIKSolver, q0, ref, max_iters: int, dt_max: float, tol: float):
@@ -979,6 +1114,9 @@ class _SceneSolver:
     hand_points_fn: Callable[[Any], Any] | None = None  # object hand/head surface points, (T, H, 3)
     terrain_hand_points_fn: Callable[[Any], Any] | None = None  # terrain hand/head points
     sole_points_fn: Callable[[Any], Any] | None = None  # dense stair-edge sole points
+    support_points_fn: Callable[[Any], Any] | None = None  # real sole proxy points for support mode
+    support_point_slices: tuple[tuple[int, int], ...] = ()
+    support_band_m: float = _DEFAULT_SUPPORT_BAND_M
     self_collision_gap_fn: Callable[[Any], Any] | None = None  # active self-collision pairs (T, M)
     tasks: tuple[str, ...] = ()
     project_solve: Callable[..., Any] | None = None
@@ -1068,8 +1206,27 @@ def _build_scene_solver(
     robot_model: URDFRobotModel | None = None,
     entries: Sequence[Any] | None = None,
 ) -> _SceneSolver:
+    contact_mode = _validate_scene_contact_mode(frax_config, scene_config)
+    use_support_contact = contact_mode == "support"
     if has_stick and has_no_slip:
         raise ValueError("FootStickConstraint and NoSlipTask are mutually exclusive")
+    if use_support_contact:
+        if has_stick or not has_no_slip:
+            raise ValueError(
+                "contact_mode='support' requires foot_anti_slip_mode='no_slip' with active foot "
+                "support"
+            )
+        if not has_terrain and not frax_config.floor:
+            raise ValueError(
+                "contact_mode='support' on flat scenes requires frax_config.floor=True"
+            )
+        if not no_slip_feet_support or any(
+            len(np.asarray(j).reshape(-1)) == 0 or len(np.asarray(p).reshape(-1, 3)) == 0
+            for j, p in no_slip_feet_support
+        ):
+            raise ValueError(
+                "contact_mode='support' requires non-empty real sole proxies for every foot"
+            )
     robot = model.robot
     # Route scene barrier, joint-limit, and plant gains through the shared EMR gain policy
     # (honoring cbf_gain_dt_cap and high-fps caps); scene tracking retains its calibrated fps clock.
@@ -1135,6 +1292,7 @@ def _build_scene_solver(
                     else float(frax_config.floor_margin)
                 ),
                 terrain_key="terrain" if has_terrain else None,
+                side_indices=tuple(range(len(no_slip_feet_support))),
             )
         )
         task_names.append("no_slip")
@@ -1361,6 +1519,25 @@ def _build_scene_solver(
         if "hand_spheres_body" in extra_term_names:
             names.append("hand_spheres_body")
 
+    support_band_m = _DEFAULT_SUPPORT_BAND_M
+    if use_support_contact:
+        from .support import SupportContactConstraint
+
+        support_floor_z = (
+            float(scene_config.terrain_margin) if has_terrain else float(frax_config.floor_margin)
+        )
+        support_constraint = SupportContactConstraint(
+            robot,
+            no_slip_feet_support,
+            side_indices=tuple(range(len(no_slip_feet_support))),
+            gain=cbf_gain,
+            floor_z=support_floor_z,
+            terrain=bool(has_terrain),
+        )
+        constraints.append(support_constraint)
+        names.append("support_contact")
+        support_band_m = float(support_constraint.band)
+
     eff_reg = _regularization(model, frax_config, robot=robot_model, entries=entries)
     solver = DiffIKSolver(
         robot,
@@ -1509,6 +1686,30 @@ def _build_scene_solver(
 
         sole_points_fn = jax.jit(jax.vmap(sole_points))
 
+    support_points_fn = None
+    support_point_slices: tuple[tuple[int, int], ...] = ()
+    if use_support_contact and no_slip_feet_support:
+        sup_j_parts: list[NDArray[np.int64]] = []
+        sup_p_parts: list[NDArray[np.float64]] = []
+        slices_list: list[tuple[int, int]] = []
+        off = 0
+        for j_arr, p_arr in no_slip_feet_support:
+            ja = np.asarray(j_arr, dtype=np.int64).reshape(-1)
+            pa = np.asarray(p_arr, dtype=np.float64).reshape(-1, 3)
+            sup_j_parts.append(ja)
+            sup_p_parts.append(pa)
+            slices_list.append((off, off + len(ja)))
+            off += len(ja)
+        sup_j = np.concatenate(sup_j_parts)
+        sup_p = np.vstack(sup_p_parts)
+        support_point_slices = tuple(slices_list)
+
+        def support_points(q):
+            tfs = robot.joint_to_world_transforms(q)[sup_j]
+            return jnp.einsum("pab,pb->pa", tfs[:, :3, :3], sup_p) + tfs[:, :3, 3]
+
+        support_points_fn = jax.jit(jax.vmap(support_points))
+
     return _SceneSolver(
         ik=solver,
         solve=jax.jit(solve),
@@ -1519,6 +1720,9 @@ def _build_scene_solver(
         hand_points_fn=hand_points_fn,
         terrain_hand_points_fn=terrain_hand_points_fn,
         sole_points_fn=sole_points_fn,
+        support_points_fn=support_points_fn,
+        support_point_slices=support_point_slices,
+        support_band_m=support_band_m,
         self_collision_gap_fn=sc_gap_fn,
         tasks=tuple(task_names),
         project_solve=jax.jit(project_solve),
@@ -1593,6 +1797,7 @@ class FraxScenePipeline:
             self.scene_config = (
                 FraxSceneConfig.from_profile("emr") if resolved_prof == "emr" else FraxSceneConfig()
             )
+        _validate_scene_contact_mode(self.frax_config, self.scene_config)
         # Collision spheres are needed for the terrain barrier even with the flat floor off.
         # Keep full finger collision geometry until a motion's actual planned hand sides are known.
         self.frax_model = _frax_model_for(
@@ -1683,10 +1888,12 @@ class FraxScenePipeline:
         model: FraxRobotModel | None = None,
     ) -> _SceneSolver:
         model = self.frax_model if model is None else model
+        contact_mode = _resolved_contact_mode(self.frax_config)
         ns_key = tuple((tuple(int(x) for x in j), _offset_key(p)) for j, p in no_slip_feet_support)
         key: tuple[Any, ...] = (
             model.cache_key,
             self.frax_config,
+            contact_mode,
             self.scene_config,
             round(float(fps), 6),
             tuple(point_joints),
@@ -1986,6 +2193,9 @@ class FraxScenePipeline:
             # the compiled scan.
             if progress_callback is not None:
                 progress_callback(name, done, total)
+
+        contact_mode = _validate_scene_contact_mode(self.frax_config, self.scene_config)
+        use_support_contact = contact_mode == "support"
 
         if motion.num_frames == 0:
             return self._empty_result(motion)
@@ -2319,6 +2529,15 @@ class FraxScenePipeline:
                 substeps=int(cfg.substeps),
             )
         anti_slip_mode = cfg.foot_anti_slip_mode
+        if use_support_contact and grid is None and not self.frax_config.floor:
+            raise ValueError(
+                "contact_mode='support' on flat scenes requires frax_config.floor=True"
+            )
+        if use_support_contact and not foot_idx:
+            raise ValueError(
+                "contact_mode='support' requires resolved foot points and real sole proxies, "
+                "but no foot points were resolved for this robot"
+            )
         has_stick = bool(anti_slip_mode == "stick" and cfg.foot_sticking and foot_idx)
         has_no_slip = bool(anti_slip_mode == "no_slip" and foot_idx)
         need_stance = bool(
@@ -2356,7 +2575,7 @@ class FraxScenePipeline:
                 jf = point_joints[fi]
                 tf_jf = tfs_def_stance[jf]
                 z_pt = float((tf_jf[:3, :3] @ point_offsets[fi, :3, 3] + tf_jf[:3, 3])[2])
-                if pt.body_name in ns_by_body:
+                if pt.body_name in ns_by_body and len(ns_by_body[pt.body_name][0]) > 0:
                     sj_list, sp_arr = ns_by_body[pt.body_name]
                     z_sole_pts = [
                         float((tfs_def_stance[sj, :3, :3] @ sp + tfs_def_stance[sj, :3, 3])[2])
@@ -2364,19 +2583,47 @@ class FraxScenePipeline:
                     ]
                     ankle_rest_h[idx_f] = max(0.0, z_pt - min(z_sole_pts))
                 else:
+                    if use_support_contact:
+                        raise ValueError(
+                            "contact_mode='support' requires real sole proxies for every foot, "
+                            f"but foot body {pt.body_name!r} has no sole proxy geometry "
+                            "(ankle-as-sole fallback is disallowed)"
+                        )
                     ankle_rest_h[idx_f] = 0.04
 
-        stance_mask = (
-            _terrain_stance_mask(
+        if need_stance and use_support_contact:
+            stance_src = np.asarray(
+                st.source_positions if st.source_positions is not None else targets,
+                dtype=np.float64,
+            )
+            terrain_bounds = (
+                None
+                if terrain is None
+                else (
+                    np.asarray(terrain.min_point, dtype=np.float64),
+                    (int(terrain.hf.shape[0]), int(terrain.hf.shape[1])),
+                    float(terrain.dx),
+                )
+            )
+            stance_mask = _terrain_stance_mask(
+                stance_src[:, foot_idx, :],
+                fps,
+                grid,
+                ankle_rest_h,
+                velocity_threshold=float(cfg.foot_sticking_velocity_threshold),
+                strict_support=True,
+                valid_bounds=terrain_bounds,
+            )
+        elif need_stance:
+            stance_mask = _terrain_stance_mask(
                 targets[:, foot_idx, :],
                 fps,
                 grid,
                 ankle_rest_h,
                 velocity_threshold=float(cfg.foot_sticking_velocity_threshold),
             )
-            if need_stance
-            else np.zeros((T, len(foot_idx)), dtype=bool)
-        )
+        else:
+            stance_mask = np.zeros((T, len(foot_idx)), dtype=bool)
         stick_frames = (
             int(planted.any(axis=1).sum())
             if has_stick
@@ -2386,12 +2633,18 @@ class FraxScenePipeline:
             frames["foot_speed_cap"] = speed_cap_arr
         elif has_no_slip:
             for fi, pt in zip(foot_idx, foot_pts_resolved, strict=True):
-                if pt.body_name in ns_by_body:
+                if pt.body_name in ns_by_body and len(ns_by_body[pt.body_name][0]) > 0:
                     sj_list, sp_arr = ns_by_body[pt.body_name]
                     no_slip_feet_support.append(
                         (np.asarray(sj_list, dtype=np.int64), np.asarray(sp_arr, dtype=np.float64))
                     )
                 else:
+                    if use_support_contact:
+                        raise ValueError(
+                            "contact_mode='support' requires real sole proxies for every foot, "
+                            f"but foot body {pt.body_name!r} has no sole proxy geometry "
+                            "(ankle-as-sole fallback is disallowed)"
+                        )
                     no_slip_feet_support.append(
                         (
                             np.asarray([point_joints[fi]], dtype=np.int64),
@@ -2401,18 +2654,23 @@ class FraxScenePipeline:
             cw = contact_weights(stance_mask, fps=fps)
             frames["contact_w"] = cw
             frames["plant_w"] = cw
+            if use_support_contact:
+                frames["support_mode"] = np.where(
+                    stance_mask, _SUPPORT_MODE_UNKNOWN_CONTACT, _SUPPORT_MODE_SWING
+                ).astype(np.int32)
 
         # ---- stance sole-normal terrain alignment task ----
         sole_normal_joints: list[int] = []
         sole_normal_local_ups: NDArray[np.float64] | None = None
-        if grid is not None and cfg.sole_normal_weight > 0.0 and foot_idx:
-            sole_normal_joints = [point_joints[i] for i in foot_idx]
-            world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-            sole_normal_local_ups = np.stack(
-                [tfs_def_stance[j, :3, :3].T @ world_up for j in sole_normal_joints], axis=0
-            )
+        if grid is not None and foot_idx and (cfg.sole_normal_weight > 0.0 or use_support_contact):
             frames["sole_target_normal"] = terrain_support_normal_at(grid, targets[:, foot_idx, :2])
-            frames["sole_normal_w"] = contact_weights(stance_mask, fps=fps)
+            if cfg.sole_normal_weight > 0.0:
+                sole_normal_joints = [point_joints[i] for i in foot_idx]
+                world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                sole_normal_local_ups = np.stack(
+                    [tfs_def_stance[j, :3, :3].T @ world_up for j in sole_normal_joints], axis=0
+                )
+                frames["sole_normal_w"] = contact_weights(stance_mask, fps=fps)
 
         # ---- optional scene arm rotations consuming arms.py ----
         arm_joints: list[int] = []
@@ -2614,9 +2872,12 @@ class FraxScenePipeline:
             obj_qp_margins = np.concatenate(o_m_parts, axis=0)
 
         hand_body_pre_frax: list[NDArray | None] = [None]
+        support_floor_z = (
+            float(cfg.terrain_margin) if grid is not None else float(self.frax_config.floor_margin)
+        )
 
         def guard_gaps(jq: NDArray) -> NDArray:
-            """Active QP residuals for floor, terrain, object, self-collision, and velocity."""
+            """Active QP residuals for floor, terrain, object, self-collision, support, and vmax."""
             parts = []
             if terrain_spheres:
                 t_g = terrain_gaps(jq)
@@ -2655,6 +2916,20 @@ class FraxScenePipeline:
                             frames["hand_sph_r"],
                         )
                     )
+            if use_support_contact and solver.support_points_fn is not None:
+                q_sup = jnp.asarray(model.frax_q_from_joint_q(jq))
+                sup_pts = np.asarray(solver.support_points_fn(q_sup), dtype=np.float64)
+                parts.append(
+                    _support_contact_guard_gaps(
+                        sup_pts,
+                        solver.support_point_slices,
+                        stance_mask,
+                        fps,
+                        grid=grid,
+                        surface_margin=support_floor_z,
+                        band_m=solver.support_band_m,
+                    )
+                )
             if urdf_vmax is not None and len(jq) >= 2:
                 finite_cols = np.isfinite(urdf_vmax)
                 lim = urdf_vmax[finite_cols]
@@ -2729,6 +3004,7 @@ class FraxScenePipeline:
                 or object_gap_per_frame is not None
                 or solver.self_collision_gap_fn is not None
                 or (hand_body_constraint is not None and "hand_sph_c" in frames)
+                or (use_support_contact and solver.support_points_fn is not None)
                 or urdf_vmax is not None
             )
             if has_guard:
@@ -2755,6 +3031,14 @@ class FraxScenePipeline:
                         if "hand_sph_c" in frames:
                             proj_frames["hand_sph_c"] = frames["hand_sph_c"][a:b]
                             proj_frames["hand_sph_r"] = frames["hand_sph_r"][a:b]
+                        if use_support_contact:
+                            proj_frames["support_mode"] = frames["support_mode"][a:b]
+                            proj_frames["contact_w"] = frames["contact_w"][a:b]
+                            proj_frames["plant_w"] = frames["plant_w"][a:b]
+                            if "sole_target_normal" in frames:
+                                proj_frames["sole_target_normal"] = frames["sole_target_normal"][
+                                    a:b
+                                ]
                         win_pad = _pad_frames(proj_frames, win_padded_len)
                         q0_w = np.asarray(q_frax_win[0], dtype=np.float64)
                         fn_w, _ = solver.project_compiled_for(win_pad, static, q0_w)
@@ -2789,6 +3073,8 @@ class FraxScenePipeline:
                     "violated_frames_after": sm_res.violated_frames_after,
                     "window_buckets_used": list(sm_res.window_buckets_used),
                 }
+                if use_support_contact:
+                    smoother_meta["support_contact_guarded"] = True
             else:
                 joint_q = q_sm
                 smoother_meta = {
@@ -2826,6 +3112,14 @@ class FraxScenePipeline:
                     grid.vertical_clearance(sp_pts, np.full(sp_pts.shape[:-1], sp_rad)).min()
                 )
                 drop = min(drop, sp_drop)
+            if use_support_contact and solver.support_points_fn is not None:
+                sup_snap_pts = np.asarray(solver.support_points_fn(q_out), dtype=np.float64)
+                sup_drop = float(
+                    grid.vertical_clearance(
+                        sup_snap_pts, np.full(sup_snap_pts.shape[:-1], margin, dtype=np.float64)
+                    ).min()
+                )
+                drop = min(drop, sup_drop)
             floor_offset = _terrain_snap_offset(drop)
             if object_gap_per_frame is not None:
                 floor_offset, reduced = _limit_root_shift(
@@ -2869,7 +3163,7 @@ class FraxScenePipeline:
                 self.robot,
                 joint_q,
                 root_coord_count=7,
-                ground_z=0.0,
+                ground_z=support_floor_z if use_support_contact else 0.0,
                 robust=bool(getattr(self.front.cfg, "clip_floor_snap_robust", False)),
             )
             reduced = False
@@ -3028,6 +3322,7 @@ class FraxScenePipeline:
                 "constraints": list(solver.constraints),
                 "tasks": list(solver.tasks),
                 "anti_slip_mode": anti_slip_mode,
+                "contact_mode": contact_mode,
                 "collision_source": model.collision_source,
                 "collision_spheres": model.num_collision_spheres,
                 "floor_spheres": len(model.floor_sphere_idxs),
@@ -3066,6 +3361,41 @@ class FraxScenePipeline:
         }
         if smoother_meta is not None:
             meta["frax"]["smoother"] = smoother_meta
+        if use_support_contact and solver.support_points_fn is not None:
+            sup_pts_final = np.asarray(solver.support_points_fn(q_out), dtype=np.float64).copy()
+            sup_pts_final[..., 2] -= floor_offset
+            surf_z_final = (
+                grid.column_height_at(sup_pts_final[..., :2]) if grid is not None else 0.0
+            )
+            d_final = sup_pts_final[..., 2] - surf_z_final - support_floor_z
+            final_min_clearance = float(d_final.min()) if d_final.size else None
+            stance_d_parts = [
+                np.min(d_final[:, s0:s1], axis=1)[stance_mask[:, f]]
+                for f, (s0, s1) in enumerate(solver.support_point_slices)
+                if np.any(stance_mask[:, f])
+            ]
+            stance_d_all = (
+                np.concatenate(stance_d_parts) if stance_d_parts else np.zeros(0, dtype=np.float64)
+            )
+            final_stance_p95 = (
+                float(np.percentile(stance_d_all, 95)) if stance_d_all.size else None
+            )
+            meta["frax"]["support_contact"] = {
+                "active": True,
+                "surface": "terrain" if grid is not None else "flat",
+                "floor_z_margin_m": float(support_floor_z),
+                "band_m": float(solver.support_band_m),
+                "feet": len(no_slip_feet_support),
+                "points_per_foot": [int(len(j)) for j, _ in no_slip_feet_support],
+                "stance_frames_per_foot": [
+                    int(stance_mask[:, f].sum()) for f in range(len(foot_idx))
+                ],
+                "any_stance_frames": int(stance_mask.any(axis=1).sum()),
+                "has_sole_target_normal": bool("sole_target_normal" in frames),
+                "smoother_guarded": bool(smoother_meta is not None),
+                "final_min_clearance_m": final_min_clearance,
+                "final_stance_p95_clearance_m": final_stance_p95,
+            }
         if object_feedback_meta is not None:
             meta["object_feedback"] = object_feedback_meta
         if hand_retarget_meta is not None:

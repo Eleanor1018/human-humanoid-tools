@@ -760,3 +760,41 @@ def test_upward_ankle_conflict_scale_invariance_and_floor_compatibility(toy_mode
     v1 = _solve_scaled(1.0)
     assert np.max(np.abs(_solve_scaled(0.2) - v1)) < 1e-5
     assert np.max(np.abs(_solve_scaled(5.0) - v1)) < 1e-5
+
+
+def test_terrain_contact_uses_tread_top_and_local_basis(toy_model):
+    """A split-level sole has one valid tread, not an interpolated stair height."""
+    con = SupportContactConstraint(
+        toy_model.robot,
+        [(np.array([0, 0]), [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]])],
+        side_indices=(1,),
+        terrain=True,
+        gain=24.0,
+        floor_z=0.001,
+    )
+    tf = jnp.eye(4)[None].at[0, 2, 3].set(0.206)
+    jv = jnp.eye(3)[None]
+    jw = jnp.zeros_like(jv)
+    ref = {
+        "plant_w": jnp.asarray([0.0, 1.0]),
+        "contact_w": jnp.asarray([0.0, 1.0]),
+        "support_mode": jnp.asarray([0, 2]),
+        "sole_target_normal": jnp.asarray([[0.0, 0.0, 1.0], [-0.6, 0.0, 0.8]]),
+        "terrain": {
+            "origin": jnp.zeros(2),
+            "inv_dx": jnp.array(10.0),
+            "heights": jnp.array([[0.0], [0.2]]),
+            "floor_z": jnp.array(0.0),
+        },
+    }
+    selected = jax.jit(con.selected_with_fk)
+    gap, jac, wn, wt = selected(tf, jv, jw, ref)
+    np.testing.assert_allclose(gap, [0.005 * 0.8], atol=1e-10)
+    np.testing.assert_allclose(jac[0, 2], ref["sole_target_normal"][1], atol=1e-10)
+    np.testing.assert_allclose(jac[0] @ jac[0].T, np.eye(3), atol=1e-10)
+    assert float(wn[0]) == float(wt[0]) == 1.0
+    # A whole foot outside the grid must never be snapped to a clamped edge cell.
+    outside = tf.at[0, 0, 3].set(-1.0)
+    g, h = jax.jit(con.rows_with_fk)(outside, jv, jw, ref)
+    assert np.isfinite(h).all() and np.all(h >= 0.0)
+    assert np.allclose(g, 0.0)
