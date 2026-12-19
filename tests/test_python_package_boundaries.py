@@ -58,11 +58,12 @@ ALLOWED_DEPENDENCIES: dict[str, frozenset[str]] = {
     "robot": frozenset({"core", "utils"}),
     "io": frozenset({"bodymodels", "core", "robot"}),
     "integrations": frozenset(),
+    "plugins": frozenset({"retarget"}),
+    "remote": frozenset({"io", "plugins", "rtc", "services"}),
+    "rtc": frozenset(),
     "retarget": frozenset({"bodymodels", "core", "io", "robot", "utils"}),
     "analysis": frozenset({"core", "io", "retarget", "robot", "services"}),
-    "services": frozenset(
-        {"_version", "contracts", "core", "io", "retarget", "robot", "utils"}
-    ),
+    "services": frozenset({"_version", "contracts", "core", "io", "retarget", "robot", "utils"}),
     "web": frozenset(
         {
             "analysis",
@@ -71,6 +72,7 @@ ALLOWED_DEPENDENCIES: dict[str, frozenset[str]] = {
             "contracts",
             "core",
             "integrations",
+            "plugins",
             "io",
             "retarget",
             "robot",
@@ -80,7 +82,9 @@ ALLOWED_DEPENDENCIES: dict[str, frozenset[str]] = {
     ),
     "viewer": frozenset({"core", "services"}),
     "mcp": frozenset({"_version", "application", "contracts", "retarget", "services"}),
-    "cli": frozenset({"_version", "bodymodels", "contracts", "core", "io", "retarget", "robot"}),
+    "cli": frozenset(
+        {"_version", "bodymodels", "contracts", "core", "io", "plugins", "retarget", "robot"}
+    ),
 }
 
 # These command modules are composition roots that start a host.  The exception
@@ -88,6 +92,9 @@ ALLOWED_DEPENDENCIES: dict[str, frozenset[str]] = {
 # blanket access to every Web or Viewer implementation module.
 CLI_HOST_LAUNCH_EXCEPTIONS: dict[str, frozenset[str]] = {
     "hhtools/cli/desktop_sidecar.py": frozenset({"hhtools.web.dependencies", "hhtools.web.server"}),
+    "hhtools/cli/remote.py": frozenset(
+        {"hhtools.remote.auth", "hhtools.remote.workspace", "hhtools.remote.worker"}
+    ),
     "hhtools/cli/web.py": frozenset({"hhtools.web.dependencies", "hhtools.web.server"}),
 }
 
@@ -658,7 +665,7 @@ def _is_allowed(item: InternalImport) -> bool:
 def _fix_hint(source_group: str, target_group: str) -> str:
     if target_group == "__root__":
         return "Replace or explicitly inventory the computed dynamic import."
-    hosts = {"cli", "mcp", "viewer", "web"}
+    hosts = {"cli", "mcp", "viewer", "web", "remote"}
     if source_group in hosts and target_group in hosts:
         if source_group == "cli":
             return (
@@ -761,7 +768,7 @@ def test_dependency_policy_covers_packages_without_preapproving_edges() -> None:
 def test_dependency_policy_is_acyclic_and_keeps_hosts_at_the_edge() -> None:
     """Keep adapters out of reusable packages and the reviewed graph cycle-free."""
 
-    host_groups = {"cli", "mcp", "viewer", "web"}
+    host_groups = {"cli", "mcp", "viewer", "web", "remote"}
     imports_of_hosts = sorted(
         (source, target)
         for source, targets in ALLOWED_DEPENDENCIES.items()
@@ -805,7 +812,7 @@ def test_cli_host_launch_exceptions_are_exact_and_current() -> None:
         (source, target)
         for source, target in configured
         if not source.startswith("hhtools/cli/")
-        or _dependency_group(target) not in {"viewer", "web"}
+        or _dependency_group(target) not in {"viewer", "web", "remote"}
     )
     unused = sorted(configured - observed)
 

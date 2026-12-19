@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=72"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hhtools-clip-stats"
+version = "1.0.0"
+description = "CPU worker example for HHTools robot clip statistics"
+requires-python = ">=3.12"
+dependencies = ["numpy>=1.26,<3"]
+
+[project.entry-points."hhtools.tasks.v1"]
+clip_stats = "hhtools_clip_stats:factory"
+
+[tool.setuptools]
+py-modules = ["hhtools_clip_stats"]

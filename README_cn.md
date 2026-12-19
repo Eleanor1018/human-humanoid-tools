@@ -74,6 +74,7 @@ Linux 和 Windows 在有 NVIDIA GPU（CUDA 12）时会使用 GPU 加速。更小
 | **WebUI** | 在工作站或服务器上交互操作 | `uv run hhtools web` |
 | **CLI** | 大规模数据集、SSH 与脚本 | `uv run hhtools ...` |
 | **Agent** | 脚本化的 H2R、无场景 R2R 与批处理（WebUI 功能的子集） | [`hhtools agent` / `hhtools-mcp`](docs/agent.md) |
+| **远程工作台** | 从电脑或手机提交任务，在计算节点执行，浏览器内回放结果 | [搭建工作台与接入插件](docs/remote.md) |
 
 ## 文档
 

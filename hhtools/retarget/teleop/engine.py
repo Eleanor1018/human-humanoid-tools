@@ -22,6 +22,8 @@ from hhtools.retarget.dexterous.human_hand import (
     Side,
 )
 from hhtools.retarget.ik_pipeline import RetargetedMotion
+from hhtools.retarget.plugins import StreamContext, create_stream
+from hhtools.retarget.plugins.registry import check_id
 from hhtools.retarget.teleop.filters import (
     ConditionedTrackerState,
     JumpGateConfig,
@@ -38,7 +40,6 @@ from hhtools.retarget.teleop.hands import (
 from hhtools.retarget.teleop.locomotion import (
     VALID_TRACKING_MODES,
     TeleopLocomotionConfig,
-    TeleopLocomotionSolver,
     TrackingMode,
     canonicalize_tracker_name,
 )
@@ -312,6 +313,8 @@ class TeleopConfig:
     freeze_gc: bool = False
     #: Record per-step latencies up to this rolling window for p50/p95/p99 summaries.
     latency_history_limit: int = 2000
+    backend: str = "frax"
+    skeleton: str = ""
 
     def resolved_locomotion(self) -> TeleopLocomotionConfig:
         if self.locomotion is not None:
@@ -406,7 +409,12 @@ class TeleopConfig:
             foot_rot_val = _parse_wire_float(foot_rot_raw, "foot_rot_min_cutoff_hz")
             if foot_rot_val <= 0.0:
                 raise ValueError(f"foot_rot_min_cutoff_hz must be positive, got {foot_rot_val!r}")
+        skeleton = raw.get("skeleton", "")
+        if skeleton != "":
+            check_id(skeleton)
         return cls(
+            backend=check_id(raw.get("backend", "frax")),
+            skeleton=skeleton,
             mode=mode_raw,  # type: ignore[arg-type]
             nominal_fps=fps,
             hands_mode=hands_raw,  # type: ignore[arg-type]
@@ -550,9 +558,9 @@ class TeleopStepResult:
     latency_ms: float
     body_ms: float
     hand_ms: float
-    qp_converged: bool
-    qp_iters: int
-    max_slack: float
+    qp_converged: bool | None
+    qp_iters: int | None
+    max_slack: float | None
     nonfinite_fallback: bool
     qp_slack_rejected: bool = False
     qp_ruiz_fallback: bool = False
@@ -576,7 +584,7 @@ class TeleopStepResult:
             "diagnostics": {
                 "qp_converged": self.qp_converged,
                 "qp_iters": self.qp_iters,
-                "max_slack": round(self.max_slack, 6),
+                "max_slack": None if self.max_slack is None else round(float(self.max_slack), 6),
                 "nonfinite_fallback": self.nonfinite_fallback,
                 "qp_slack_rejected": self.qp_slack_rejected,
                 "qp_ruiz_fallback": self.qp_ruiz_fallback,
@@ -627,7 +635,7 @@ def build_motion_slot_map(motion: Motion) -> dict[str, int]:
     """Map canonical teleop tracker slots to bone indices in ``motion.hierarchy``."""
     names = list(motion.hierarchy.bone_names)
     slot_to_idx: dict[str, int] = {}
-    # Pass 1: exact canonical matches first (so e.g. 'Head' beats 'Neck', 'LeftArm' beats 'LeftShoulder').
+    # Prefer exact matches such as Head over Neck, and LeftArm over LeftShoulder.
     preferred_raw: dict[str, tuple[str, ...]] = {
         "pelvis": ("pelvis", "hips", "root"),
         "spine": ("spine", "spine1"),
@@ -755,11 +763,17 @@ class TeleopEngine:
             self.config.resolved_hands(),
             hands_config=hands_config,
         )
-        self.locomotion = TeleopLocomotionSolver(
-            robot_model,
-            self.config.resolved_locomotion(),
-            locked_hand_joints=self.hands.locked_joint_names,
+        self.locomotion = create_stream(
+            self.config.backend,
+            StreamContext(
+                robot_model,
+                self.config.resolved_locomotion(),
+                self.config.skeleton,
+                tuple(self.hands.locked_joint_names),
+                self.hands.config.mode,
+            ),
         )
+        self._closed = False
         self._step_index: int = 0
         self._last_timestamp: float | None = None
         self._compile_baseline: int | None = None
@@ -767,6 +781,20 @@ class TeleopEngine:
         self._nonfinite_fallbacks: int = 0
         self._gated_frames: int = 0
         self._qp_ruiz_fallbacks: int = 0
+
+    def close(self) -> None:
+        """Release this session without disturbing another session's compiled resources."""
+        if not self._closed:
+            self._closed = True
+            close = getattr(self.locomotion, "close", None)
+            if close is not None:
+                close()
+
+    def __enter__(self) -> TeleopEngine:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     @property
     def dof_names(self) -> tuple[str, ...]:
@@ -869,6 +897,8 @@ class TeleopEngine:
         allow_lazy_compile: bool = True,
     ) -> TeleopStepResult:
         """Process one causal streaming frame and return robot ``joint_q`` + diagnostics."""
+        if self._closed:
+            raise RuntimeError("teleop session is closed")
         t0 = time.perf_counter()
         dt_raw = self._resolve_dt(frame, dt)
         use_mode = frame.mode or self.locomotion.mode
@@ -1006,6 +1036,8 @@ class TeleopEngine:
         vary_dts: Sequence[float] | None = None,
     ) -> tuple[RetargetedMotion, LatencySummary]:
         """Causally stream an offline :class:`Motion` frame-by-frame into a robot trajectory."""
+        if self.config.backend != "frax":
+            self.locomotion.validate_motion(motion)
         use_mode = mode or self.locomotion.mode
         self.warmup(modes=use_mode, warmup_steps=3)
         self.reset()
@@ -1073,6 +1105,8 @@ class TeleopEngine:
         ret_meta: dict[str, Any] = {
             "robot": str(self.robot_model.preset.name),
             "retarget_backend": "teleop",
+            "teleop_backend": self.config.backend,
+            "teleop_skeleton": self.config.skeleton,
             "teleop_mode": use_mode,
             "teleop_hands_sides": sorted(hand_sides_seen),
             "teleop_latency": summary.to_dict(),
@@ -1083,6 +1117,9 @@ class TeleopEngine:
             "teleop_degraded_reasons": list(self.locomotion.degraded_reasons),
             "teleop_variable_dt": bool(vary_dts),
         }
+        if self.config.backend != "frax":
+            ret_meta["teleop_plugin_version"] = self.locomotion.plugin.version
+            ret_meta["retarget_backend"] = self.config.backend
         if vary_dts:
             ret_meta["teleop_timestamps"] = times_list
         ret = RetargetedMotion(

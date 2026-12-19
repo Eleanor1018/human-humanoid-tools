@@ -46,6 +46,8 @@ _SUBCOMMANDS: list[tuple[str, str, str]] = [
         "hhtools.cli.teleop",
         "Strict-causal streaming teleoperation replay and latency benchmark.",
     ),
+    ("plugins", "hhtools.cli.plugins", "Inspect installed retarget solver plugins."),
+    ("remote", "hhtools.cli.remote", "Run a private research workspace or compute worker."),
     ("web", "hhtools.cli.web", "Launch the HTML / three.js web UI (recommended)."),
 ]
 

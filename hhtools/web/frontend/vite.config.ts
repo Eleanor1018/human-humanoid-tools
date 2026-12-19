@@ -27,6 +27,10 @@ export default defineConfig({
     // eagerly; the optional Video-to-Motion surfaces remain on-demand.
     chunkSizeWarningLimit: 1_000,
     rolldownOptions: {
+      input: {
+        index: fileURLToPath(new URL("./index.html", import.meta.url)),
+        remote: fileURLToPath(new URL("./remote.html", import.meta.url)),
+      },
       output: {
         codeSplitting: {
           groups: [

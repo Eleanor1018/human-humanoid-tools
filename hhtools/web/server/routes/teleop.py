@@ -24,6 +24,7 @@ from hhtools.agent.boundary import (
     _loopback_host,
     _loopback_origin,
 )
+from hhtools.plugins import list_plugins, require_remote_backend
 
 _log = logging.getLogger(__name__)
 
@@ -360,8 +361,23 @@ def register_teleop_routes(
     def _build_session_engine(robot_name: str, raw_cfg: dict[str, Any]):
         from hhtools.retarget.teleop import TeleopConfig, TeleopEngine
 
+        require_remote_backend(raw_cfg.get("backend", "frax"))
         cfg = TeleopConfig.from_wire_dict(raw_cfg)
         robot_model = _resolve_registered_robot(robot_name, state)
+        if cfg.backend != "frax":
+            # A plugin owns mutable session state. Do not inspect or share FRAX XLA internals.
+            modes = raw_cfg.get("warmup_modes", cfg.mode)
+            wanted = "all" if modes == "all" else _normalize_warmup_modes(modes, cfg.mode)
+            with compile_semaphore:
+                engine = TeleopEngine(robot_model, cfg)
+                try:
+                    warm = engine.warmup(modes=wanted, freeze_gc=False, warmup_steps=2)
+                    if cfg.mode not in engine.locomotion.warmed_modes:
+                        raise ValueError("warmup_modes must include the configured mode")
+                except Exception:
+                    engine.close()
+                    raise
+                return engine, warm
         loco_cfg = cfg.resolved_locomotion()
         hand_cfg = cfg.resolved_hands()
         robot_fp = _compute_robot_cache_fingerprint(robot_model)
@@ -428,10 +444,12 @@ def register_teleop_routes(
         from hhtools.retarget.teleop.locomotion import VALID_TRACKING_MODES
 
         missing = missing_frax_dependencies()
+        providers = [p for p in list_plugins(remote=True) if p.get("stream")]
         with lock:
             cur_sessions = active_sessions
         return {
-            "available": len(missing) == 0,
+            "available": not missing or any(p["available"] for p in providers),
+            "backends": providers,
             "missing_dependencies": list(missing),
             "modes": list(VALID_TRACKING_MODES),
             "hands_modes": ["auto", "on", "off"],
@@ -467,8 +485,9 @@ def register_teleop_routes(
         finally:
             with lock:
                 active_warmups = max(0, active_warmups - 1)
-        return {
+        response = {
             "ready": True,
+            "backend": engine.config.backend,
             "robot": str(engine.robot_model.preset.name),
             "dof_names": list(engine.dof_names),
             "hand_sides": list(engine.available_hand_sides),
@@ -478,6 +497,9 @@ def register_teleop_routes(
             "degraded_reasons": list(engine.locomotion.degraded_reasons),
             "warmup": warm,
         }
+
+        await anyio.to_thread.run_sync(engine.close)
+        return response
 
     @app.websocket("/ws/teleop")
     async def teleop_websocket(websocket: WebSocket) -> None:
@@ -562,17 +584,22 @@ def register_teleop_routes(
                         continue
                     try:
                         async with step_lock:
+                            previous = engine
                             engine, warm = await anyio.to_thread.run_sync(
                                 _build_session_engine,
                                 robot_name,
                                 msg,
                             )
+                            if previous is not None:
+                                await anyio.to_thread.run_sync(previous.close)
                     except Exception as err:  # noqa: BLE001
                         await _send_error("CONFIGURE_FAILED", str(err), seq=seq)
                         continue
                     await websocket.send_json(
                         {
                             "type": "configured",
+                            "backend": engine.config.backend,
+                            "skeleton": engine.config.skeleton,
                             "seq": _safe_seq(seq),
                             "ready": True,
                             "robot": str(engine.robot_model.preset.name),
@@ -618,8 +645,12 @@ def register_teleop_routes(
                     if engine is None:
                         await _send_error("NOT_CONFIGURED", "send 'configure' first", seq=seq)
                         continue
-                    async with step_lock:
-                        await anyio.to_thread.run_sync(engine.reset)
+                    try:
+                        async with step_lock:
+                            await anyio.to_thread.run_sync(engine.reset)
+                    except Exception as err:
+                        await _send_error("RESET_FAILED", str(err), seq=seq)
+                        continue
                     await websocket.send_json({"type": "reset_ok", "seq": _safe_seq(seq)})
                     continue
 
@@ -678,5 +709,10 @@ def register_teleop_routes(
         except WebSocketDisconnect:
             pass
         finally:
-            with lock:
-                active_sessions = max(0, active_sessions - 1)
+            try:
+                if engine is not None:
+                    with anyio.CancelScope(shield=True):
+                        await anyio.to_thread.run_sync(engine.close)
+            finally:
+                with lock:
+                    active_sessions = max(0, active_sessions - 1)

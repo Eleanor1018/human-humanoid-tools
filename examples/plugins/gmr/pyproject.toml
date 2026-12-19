@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hhtools-gmr"
+version = "0.1.0"
+description = "Optional HHTools adapter for GMR LAFAN1 to Unitree G1 streaming"
+requires-python = ">=3.12,<3.14"
+dependencies = ["daqp>=0.7", "mink>=1,<2", "loop-rate-limiters", "imageio", "torch", "qpsolvers"]
+
+[project.entry-points."hhtools.solvers"]
+gmr = "hhtools_gmr:plugin"
+
+[tool.setuptools]
+py-modules = ["hhtools_gmr"]

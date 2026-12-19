@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import typer
 
+from hhtools.plugins import PluginError
 from hhtools.retarget.teleop import (
     VALID_TRACKING_MODES,
     HandTeleopConfig,
@@ -30,7 +31,8 @@ app = typer.Typer(
 
 def _load_robot_arg(robot_arg: str):
     from hhtools.robot.loader import load_robot
-    from hhtools.robot.registry import get as get_preset, preset_from_dir
+    from hhtools.robot.registry import get as get_preset
+    from hhtools.robot.registry import preset_from_dir
     from hhtools.robot.scaffold import scaffold_preset
 
     cand = Path(robot_arg).expanduser()
@@ -63,7 +65,7 @@ def _parse_modes_arg(modes_arg: str) -> tuple[TrackingMode, ...]:
     invalid = [p for p in parts if p not in VALID_TRACKING_MODES]
     if invalid:
         raise typer.BadParameter(
-            f"unsupported mode(s) {invalid}; expected subset of {list(VALID_TRACKING_MODES)} or 'all'"
+            f"unsupported mode(s) {invalid}, expected {list(VALID_TRACKING_MODES)} or 'all'"
         )
     return tuple(dict.fromkeys(parts))  # type: ignore[return-value]
 
@@ -73,6 +75,8 @@ def _save_teleop_trajectory(
     robot_model: Any,
     out_path: Path,
     fmt: str,
+    *,
+    backend: str = "frax",
 ) -> Path:
     fmt_l = fmt.lower().lstrip(".")
     if fmt_l not in ("csv", "npz", "pkl"):
@@ -88,6 +92,7 @@ def _save_teleop_trajectory(
             float(retargeted.sample_rate),
             dict(retargeted.meta or {}),
             robot_name=str(robot_model.preset.name),
+            backend=backend,
         )
         return out_path
     if fmt_l == "csv":
@@ -170,6 +175,13 @@ def replay_cmd(
         help="Input motion file (BVH, NPZ, OmniContact dir, etc.) to stream causally.",
     ),
     robot: str = typer.Option(..., "--robot", "-r", help="Target robot preset name or folder."),
+    backend: str = typer.Option("frax", "--backend", help="Streaming solver ID from plugins list."),
+    skeleton: str = typer.Option(
+        "", "--skeleton", help="Explicit input skeleton required by a plugin."
+    ),
+    human_height: float | None = typer.Option(
+        None, "--human-height", min=0.5, max=2.5, help="Fixed stature in metres."
+    ),
     mode: str = typer.Option(
         "four_point",
         "--mode",
@@ -262,6 +274,8 @@ def replay_cmd(
     motion = _load_motion_any(motion_path)
     nom_fps = float(fps) if fps is not None and fps > 0 else float(motion.framerate or 60.0)
     cfg = TeleopConfig(
+        backend=backend,
+        skeleton=skeleton,
         mode=mode_l,  # type: ignore[arg-type]
         nominal_fps=nom_fps,
         hands_mode=hands_l,  # type: ignore[arg-type]
@@ -269,33 +283,41 @@ def replay_cmd(
             mode=mode_l,  # type: ignore[arg-type]
             nominal_fps=nom_fps,
             align_rotations_to_rest=align_rotations,
+            human_height_m=human_height,
         ),
         hands=HandTeleopConfig(mode=hands_l, nominal_fps=nom_fps),  # type: ignore[arg-type]
         freeze_gc=freeze_gc,
     )
-    engine = TeleopEngine(robot_model, cfg)
+
     vary_dts = [1.0 / 30.0, 1.0 / 60.0, 1.0 / 90.0, 1.0 / 120.0] if vary_dt else None
-    ret, summary = engine.replay_motion(
-        motion,
-        mode=mode_l,  # type: ignore[arg-type]
-        fps=nom_fps,
-        max_frames=max_frames,
-        vary_dts=vary_dts,
-    )
+    try:
+        with TeleopEngine(robot_model, cfg) as engine:
+            ret, summary = engine.replay_motion(
+                motion,
+                mode=mode_l,  # type: ignore[arg-type]
+                fps=nom_fps,
+                max_frames=max_frames,
+                vary_dts=vary_dts,
+            )
+    except PluginError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
     saved_to: str | None = None
     if dest is not None:
-        saved_path = _save_teleop_trajectory(ret, robot_model, dest, eff_fmt)
+        saved_path = _save_teleop_trajectory(ret, robot_model, dest, eff_fmt, backend=backend)
         saved_to = str(saved_path)
 
     report = {
         "motion": str(motion_path),
+        "backend": backend,
+        "skeleton": skeleton,
+        "plugin_version": ret.meta.get("teleop_plugin_version"),
         "robot": str(robot_model.preset.name),
         "mode": mode_l,
         "frames": int(ret.joint_q.shape[0]),
         "sample_rate": float(ret.sample_rate),
         "variable_dt": bool(vary_dt),
-        "align_rotations": bool(align_rotations),
+        "align_rotations": bool(align_rotations) if backend == "frax" else None,
         "hand_sides": list(engine.available_hand_sides),
         "floor_active": bool(engine.locomotion.floor_active),
         "self_collision_active": bool(engine.locomotion.self_collision_active),
@@ -397,16 +419,8 @@ def bench_cmd(
                     p += np.array([0.03 * math.sin(t), 0.0, -0.08 * (1.0 - math.cos(t)) * 0.5])
                 poses[s] = (p, geom.slot_rest_rot_xyzw[s].copy())
 
-            l_kp = (
-                engine.hands._sides["left"].rest_kp
-                if "left" in engine.hands._sides
-                else None
-            )
-            r_kp = (
-                engine.hands._sides["right"].rest_kp
-                if "right" in engine.hands._sides
-                else None
-            )
+            l_kp = engine.hands._sides["left"].rest_kp if "left" in engine.hands._sides else None
+            r_kp = engine.hands._sides["right"].rest_kp if "right" in engine.hands._sides else None
             engine.step(
                 TeleopFrame(
                     poses=poses,
