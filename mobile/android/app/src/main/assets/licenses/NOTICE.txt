@@ -1,0 +1,23 @@
+HHTools for Android
+
+WebRTC Android SDK 150.7871.10
+https://github.com/webrtc-sdk/android
+The Android packaging project provides the MIT notice in webrtc-sdk-android.txt.
+The library includes native WebRTC, distributed under the BSD 3-Clause
+license in webrtc.txt.
+https://github.com/webrtc-sdk/webrtc/tree/m150_release
+
+The following dependencies use the Apache License, Version 2.0.
+The license text is in apache-2.0.txt.
+
+AndroidX Activity, Compose, Lifecycle and Material Design icons
+https://android.googlesource.com/platform/frameworks/support/
+https://github.com/google/material-design-icons
+
+Kotlin and Kotlin coroutines
+https://github.com/JetBrains/kotlin
+https://github.com/Kotlin/kotlinx.coroutines
+
+OkHttp and Okio
+https://github.com/square/okhttp
+https://github.com/square/okio
