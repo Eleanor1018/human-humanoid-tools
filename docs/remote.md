@@ -2,13 +2,13 @@
 
 A researcher can submit work from a laptop, close the tab and open the result on
 a phone. The controller owns jobs and credentials. Compute nodes make outbound
-requests for work in their assigned slots. A browser may start a separate
+requests for work in their assigned slots. The browser and [native mobile apps](../mobile/README.md) can start a separate
 WebRTC session to inspect a completed trajectory.
 
 | Component | Extension point | Guide |
 | --- | --- | --- |
 | 1. Retargeting | Clip and causal solver APIs, GMR example | [Solver plugins](solver-plugins.md) |
-| 2. Browser | Independent React entry, project catalog and job API | [Remote jobs](remote-control.md) |
+| 2. Clients | React, SwiftUI and Jetpack Compose clients sharing a project API | [Remote jobs](remote-control.md) |
 | 3. Compute | Persistent queue, worker leases, task processes | [Operator setup](#assign-a-worker) |
 | 4. Playback | MuJoCo MJCF and NPZ, aiortc video and controls | [WebRTC](webrtc.md) |
 | 5. Training | Prepare, train, resume and evaluate one RP1 policy | [PartyMimic](partymimic.md) |
@@ -51,7 +51,7 @@ RTC flags. Start the CPU worker from the checkout in a second terminal.
 2. Choose **New job → Inspect → clip**. Reopen the console after submission.
    The completed job exposes a small `summary.json` file.
 3. With the RP1 setup, choose **Retarget → frax**, set the frame limit to 48
-   and submit. Select the completed job and press **Connect**. Drag to orbit,
+   and submit. Select the completed job and press **Play**. Drag to orbit,
    seek or pause. Disconnecting the stream leaves jobs untouched.
 4. Download `motion.npz` to inspect the result. The worker retains the original
    CLI export separately. Only trajectory arrays and format fields are copied
