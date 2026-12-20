@@ -42,6 +42,8 @@ import {
   kindName,
   type StatusFilter,
 } from "./remoteUi";
+import StreamView from "./StreamView";
+import { startApplication } from "./streamClient";
 import { RtcPlayer } from "./RtcPlayer";
 
 interface Session {
@@ -64,9 +66,11 @@ function Workbench({
   catalog,
   toggleLocale,
   onSignOut,
+  onStream,
 }: Session & {
   readonly toggleLocale: () => void;
   readonly onSignOut: () => void;
+  readonly onStream: () => void;
 }) {
   const t = useLocaleText();
   const locale = useLocale();
@@ -522,6 +526,11 @@ function Workbench({
         </div>
 
         <footer className="rm-sidebar-footer">
+          {!desktop && Boolean(catalog.applications?.length) && (
+            <button type="button" className="rm-btn" onClick={onStream}>
+              {t("Stream", "串流")}
+            </button>
+          )}
           <span className="rm-sidebar-count">{countText}</span>
           {(page > 0 || more) && (
             <div className="rm-pagination">
@@ -568,6 +577,11 @@ function Workbench({
           </div>
 
           <div className="rm-toolbar-actions">
+            {Boolean(catalog.applications?.length) && (
+              <button type="button" className="rm-btn" onClick={onStream}>
+                {t("Stream", "串流")}
+              </button>
+            )}
             {catalog.rtc && selected && !jobScene && (
               <button
                 type="button"
@@ -677,6 +691,8 @@ function Workbench({
 
 function WorkspaceShell({ toggleLocale }: { readonly toggleLocale: () => void }) {
   const t = useLocaleText();
+  const locale = useLocale();
+  const [streaming, setStreaming] = useState(false);
   const [session, setSession] = useState<Session>();
   const current = useRef<RemoteClient | null>(null);
   const [busy, setBusy] = useState(false);
@@ -688,6 +704,7 @@ function WorkspaceShell({ toggleLocale }: { readonly toggleLocale: () => void })
   function signOut() {
     current.current?.close();
     current.current = null;
+    setStreaming(false);
     setSession(undefined);
     setError(undefined);
     setShowToken(false);
@@ -729,9 +746,18 @@ function WorkspaceShell({ toggleLocale }: { readonly toggleLocale: () => void })
     }
   }
 
+  if (session && streaming && session.catalog.applications?.length) {
+    return <StreamView
+      instances={session.catalog.applications}
+      locale={locale}
+      start={(id, video, fail) => startApplication(session.client.authorized, id, video, fail)}
+      onBack={() => setStreaming(false)}
+    />;
+  }
   if (session) {
     return (
       <Workbench
+        onStream={() => setStreaming(true)}
         client={session.client}
         catalog={session.catalog}
         toggleLocale={toggleLocale}

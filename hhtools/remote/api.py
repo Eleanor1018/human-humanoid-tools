@@ -67,6 +67,10 @@ class _ControlMiddleware:
 def create_app(settings: Settings) -> FastAPI:
     """Build an isolated remote API. Callers can mount their own same-origin UI last."""
     app = FastAPI(title="HHTools Remote", docs_url=None, redoc_url=None, openapi_url=None)
+    from .capabilities import validate_links
+
+    for policy in (settings.projects or {}).values():
+        validate_links(policy)
     store = Store(settings)
     app.state.remote_settings = settings
     app.state.remote_store = store
@@ -91,6 +95,18 @@ def create_app(settings: Settings) -> FastAPI:
         return WorkerIdentity(
             subject=worker.subject, project=worker.project, resources=worker.resources
         )
+
+    @router.get("/capabilities")
+    def capabilities(user: User) -> dict:
+        """List only project-visible tasks, schemas and selectable data flows."""
+        from .capabilities import describe
+
+        return describe(settings.policy(user.project))
+
+    @router.post("/preflight")
+    def preflight(user: User, spec: Submission) -> Submission:
+        """Validate an action without reserving a worker or writing a job."""
+        return store.preflight(user, spec)
 
     @router.post("/jobs", status_code=202)
     def submit(

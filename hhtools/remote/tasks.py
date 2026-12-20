@@ -33,6 +33,14 @@ class Invocation:
 Task = Callable[[TaskContext], Invocation]
 
 
+def task_manifest(task: Task, settings: dict[str, Any]):
+    """Get an adapter's effective contract without exposing worker settings."""
+    from .models import Manifest
+
+    contract = getattr(task, "manifest", None)
+    return Manifest.model_validate(contract(settings) if callable(contract) else contract)
+
+
 def resolve_task(kind: str) -> Task:
     """Resolve only a kind explicitly installed AND enabled by a worker operator."""
     if kind in {"train", "evaluate", "prepare"}:

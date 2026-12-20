@@ -17,26 +17,55 @@ NUMERICAL_RESOURCES = (
 )
 
 
+def _verify_static(archive: ZipFile, source_root: Path, package: str) -> None:
+    label = package.capitalize()
+    prefix = f"hhtools/{package}/static/"
+    static_root = source_root / prefix
+    if not static_root.is_dir():
+        raise SystemExit(f"source {label} static directory is missing: {static_root}")
+    expected = {
+        path.relative_to(source_root).as_posix(): path
+        for path in sorted(static_root.rglob("*"))
+        if path.is_file()
+    }
+    actual = set()
+    for name in archive.namelist():
+        if not name.startswith(prefix) or name.endswith("/"):
+            continue
+        if name in actual:
+            raise SystemExit(f"wheel contains duplicate {label} static file: {name}")
+        actual.add(name)
+    missing = sorted(expected.keys() - actual)
+    if missing:
+        raise SystemExit(f"wheel is missing {label} static files: {', '.join(missing)}")
+    extra = sorted(actual - expected.keys())
+    if extra:
+        raise SystemExit(
+            f"wheel contains stale or unexpected {label} static files: {', '.join(extra)}"
+        )
+    for name, source in expected.items():
+        if archive.read(name) != source.read_bytes():
+            raise SystemExit(f"wheel {label} static file differs from source: {name}")
+    for extension, kind in ((".js", "JavaScript"), (".css", "stylesheet")):
+        if not any(
+            name.startswith(f"{prefix}assets/") and name.endswith(extension) for name in actual
+        ):
+            raise SystemExit(f"wheel has no built {label} renderer {kind}")
+
+
 def verify_wheel(wheel: Path, *, source_root: Path = REPO_ROOT) -> None:
     if not wheel.is_file():
         raise SystemExit(f"wheel not found: {wheel}")
 
     required = {
         "hhtools/web/static/index.html",
+        "hhtools/remote/static/remote.html",
         "hhtools/viewer/anatomy.py",
         "hhtools/viewer/cache.py",
         "hhtools/viewer/library.py",
         "hhtools/io/isaaclab_trajectory.py",
         "hhtools/py.typed",
         *NUMERICAL_RESOURCES,
-    }
-    static_root = source_root / "hhtools" / "web" / "static"
-    if not static_root.is_dir():
-        raise SystemExit(f"source Web static directory is missing: {static_root}")
-    expected_static = {
-        path.relative_to(source_root).as_posix(): path
-        for path in sorted(static_root.rglob("*"))
-        if path.is_file()
     }
 
     with ZipFile(wheel) as archive:
@@ -52,32 +81,8 @@ def verify_wheel(wheel: Path, *, source_root: Path = REPO_ROOT) -> None:
                 raise SystemExit(f"source numerical resource is missing: {name}")
             if archive.read(name) != source.read_bytes():
                 raise SystemExit(f"wheel numerical resource differs from source: {name}")
-        wheel_static = {
-            name
-            for name in names
-            if name.startswith("hhtools/web/static/") and not name.endswith("/")
-        }
-        missing_static = sorted(set(expected_static) - wheel_static)
-        if missing_static:
-            raise SystemExit(
-                f"wheel is missing Web static files: {', '.join(missing_static)}"
-            )
-        extra_static = sorted(wheel_static - set(expected_static))
-        if extra_static:
-            raise SystemExit(
-                f"wheel contains stale or unexpected Web static files: {', '.join(extra_static)}"
-            )
-        for name, source in expected_static.items():
-            if archive.read(name) != source.read_bytes():
-                raise SystemExit(f"wheel Web static file differs from source: {name}")
-    if not any(
-        name.startswith("hhtools/web/static/assets/") and name.endswith(".js") for name in names
-    ):
-        raise SystemExit("wheel has no built Web renderer JavaScript")
-    if not any(
-        name.startswith("hhtools/web/static/assets/") and name.endswith(".css") for name in names
-    ):
-        raise SystemExit("wheel has no built Web renderer stylesheet")
+        for package in ("web", "remote"):
+            _verify_static(archive, source_root, package)
 
     forbidden_files = {
         "hhtools/cli/ui.py",

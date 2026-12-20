@@ -7,6 +7,7 @@ export interface RemoteCatalog {
   project: string;
   subject: string;
   rtc: boolean;
+  applications?: string[];
   replay: boolean;
   downloads: string[];
   tasks: { kind: string; assets: string[] }[];

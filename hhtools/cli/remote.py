@@ -117,3 +117,10 @@ def initialize(
             path.chmod(0o600)
             file.write(value + "\n")
     typer.echo(f"Workspace created in {root}. Keep *.token private.")
+
+
+def export_tasks(names: list[str], worker: Path | None) -> dict:
+    """Resolve only named worker contracts for the plugin inspector."""
+    from hhtools.remote.worker import export_manifests
+
+    return export_manifests(names, worker)

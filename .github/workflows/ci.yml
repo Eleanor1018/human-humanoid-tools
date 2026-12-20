@@ -147,7 +147,7 @@ jobs:
         working-directory: .
         shell: bash
         run: |
-          git status --porcelain -- hhtools/web/static > "$RUNNER_TEMP/hhtools-static-status.txt"
+          git status --porcelain -- hhtools/web/static hhtools/remote/static > "$RUNNER_TEMP/hhtools-static-status.txt"
           cat "$RUNNER_TEMP/hhtools-static-status.txt"
           test ! -s "$RUNNER_TEMP/hhtools-static-status.txt"
 

@@ -21,12 +21,19 @@ struct HHToolsApp: App {
                     }
                 }
             }
-            .preferredColorScheme(.light)
-            .tint(.blue)
             .environment(\.locale, Locale(identifier: "zh-Hans"))
             .overlay {
                 if phase != .active {
-                    Color.white.ignoresSafeArea().overlay { Image("Robot").resizable().frame(width: 75, height: 75).clipShape(.rect(cornerRadius: 17)) }
+                    Color(.systemBackground)
+                        .ignoresSafeArea()
+                        .overlay {
+                            Image("Robot")
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 75, height: 75)
+                                .clipShape(.rect(cornerRadius: 17, style: .continuous))
+                                .accessibilityHidden(true)
+                        }
                 }
             }
         }
@@ -57,58 +64,78 @@ private struct ConnectView: View {
     @FocusState private var focus: Field?
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 32) {
-                VStack(spacing: 12) {
-                    Image("Robot").resizable().frame(width: 84, height: 84).clipShape(.rect(cornerRadius: 19)).accessibilityHidden(true)
-                    Text("HHTools").font(.largeTitle.bold())
+        NavigationStack {
+            Form {
+                Section {
+                    VStack(spacing: 12) {
+                        Image("Robot")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 76, height: 76)
+                            .clipShape(.rect(cornerRadius: 17, style: .continuous))
+                            .accessibilityHidden(true)
+                        Text("HHTools")
+                            .font(.largeTitle.bold())
+                    }
+                    .frame(maxWidth: .infinity)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 16, leading: 0, bottom: 4, trailing: 0))
                 }
-                VStack(spacing: 0) {
-                    HStack(spacing: 14) {
-                        Image(systemName: "server.rack").frame(width: 24).foregroundStyle(.secondary)
+
+                Section {
+                    Label {
                         TextField("服务器地址", text: $server)
-                            .keyboardType(.URL).focused($focus, equals: .server)
-                            .submitLabel(.next).onSubmit { focus = .token }
+                            .keyboardType(.URL)
+                            .textContentType(.URL)
+                            .focused($focus, equals: .server)
+                            .submitLabel(.next)
+                            .onSubmit { focus = .token }
                             .accessibilityLabel("服务器地址")
+                    } icon: {
+                        Image(systemName: "server.rack")
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                     }
-                    .frame(minHeight: 58)
-                    Divider().padding(.leading, 38)
-                    HStack(spacing: 14) {
-                        Image(systemName: "key").frame(width: 24).foregroundStyle(.secondary)
+                    Label {
                         SecureField("访问令牌", text: $token)
-                            .privacySensitive().focused($focus, equals: .token)
-                            .submitLabel(.go).onSubmit { connect() }
+                            .privacySensitive()
+                            .focused($focus, equals: .token)
+                            .submitLabel(.go)
+                            .onSubmit { connect() }
+                    } icon: {
+                        Image(systemName: "key")
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                     }
-                    .frame(minHeight: 58)
                 }
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .padding(.horizontal, 16)
-                .background(Color(.secondarySystemBackground), in: .rect(cornerRadius: 18))
                 .disabled(busy)
-                VStack(spacing: 15) {
+
+                Section {
                     Button(action: connect) {
-                        Group {
-                            if busy { ProgressView().tint(.white) }
-                            else { Text("连接工作区").font(.headline) }
+                        if busy {
+                            ProgressView()
+                                .frame(maxWidth: .infinity)
+                        } else {
+                            Text("连接工作区")
+                                .fontWeight(.semibold)
+                                .frame(maxWidth: .infinity)
                         }
-                        .frame(maxWidth: .infinity, minHeight: 34)
                     }
-                    .buttonStyle(.borderedProminent).controlSize(.large).buttonBorderShape(.capsule)
                     .disabled(busy || server.isEmpty || token.isEmpty)
+                } footer: {
                     if let error = message ?? (expired ? "访问令牌已过期，请重新连接" : nil) {
-                        Text(error).font(.subheadline).foregroundStyle(.red)
+                        Text(error)
+                            .foregroundStyle(.red)
                     }
                 }
             }
-            .frame(maxWidth: 420)
-            .padding(.horizontal, 26)
-            .padding(.vertical, 45)
-            .containerRelativeFrame(.vertical) { height, _ in max(360, height * 0.88) }
-            .frame(maxWidth: .infinity)
+            .formStyle(.grouped)
+            .scrollDismissesKeyboard(.interactively)
+            .navigationBarTitleDisplayMode(.inline)
         }
-        .scrollDismissesKeyboard(.interactively)
-        .scrollBounceBehavior(.basedOnSize)
     }
 
     private func connect() {
@@ -155,6 +182,7 @@ struct AccountView: View {
                     }
                 }
             }
+            .formStyle(.grouped)
             .navigationTitle("工作区")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

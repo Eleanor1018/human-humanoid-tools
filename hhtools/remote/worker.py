@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import secrets
@@ -10,27 +11,40 @@ import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, Self
+from pathlib import Path
+from typing import Any, Literal, Self
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from hhtools.services.runtime_lease import try_advisory_exclusive_lock
 
-from .artifacts import directory
+from .artifacts import directory, snapshot
 from .executor import Lease, execute
-from .models import Claim, ClaimResult, Finish, Heartbeat, Job, Kind, Name, Resource, WorkerIdentity
+from .models import (
+    MAX_HANDOFF_BYTES,
+    Claim,
+    ClaimResult,
+    Finish,
+    Heartbeat,
+    Job,
+    Kind,
+    Name,
+    Resource,
+    WorkerIdentity,
+)
 from .paths import AbsolutePath
 from .slots import Allocation, admit, available, has_space
-from .tasks import TaskContext, resolve_task
+from .tasks import TaskContext, resolve_task, task_manifest
 
 log = logging.getLogger(__name__)
 
 
 class Binding(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    assets: dict[Name, AbsolutePath] = Field(min_length=1, max_length=512)
+    assets: dict[Name, AbsolutePath] = Field(default_factory=dict, max_length=512)
+    handoff: dict[Name, Literal["file", "library"]] = Field(default_factory=dict)
     settings: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -73,11 +87,26 @@ class WorkerConfig(BaseModel):
             raise ValueError("prepare requires a CPU slot")
         if not gpu and {"train", "evaluate"}.intersection(self.tasks):
             raise ValueError("PartyMimic training and evaluation require a GPU allocation")
+        for binding in self.tasks.values():
+            if binding.handoff.keys() & binding.assets.keys():
+                raise ValueError("handoff and local asset IDs must be distinct")
+            if not 1 <= len(binding.assets) + len(binding.handoff) <= 512:
+                raise ValueError("expected 1 to 512 assets per task")
         return self
 
     @property
     def slot(self) -> str:
         return self.allocation.gpu_uuid if self.allocation else self.resource.replace(":", "-")
+
+
+def export_manifests(names: list[str], worker: Path | None) -> dict[str, Any]:
+    bindings = json.loads(worker.read_text())["tasks"] if worker else {}
+    plugins = {}
+    for name in names:
+        task = resolve_task(TypeAdapter(Kind).validate_python(name))
+        settings = bindings[name].get("settings", {}) if worker else {}
+        plugins[name] = task_manifest(task, settings).model_dump()
+    return plugins
 
 
 class Worker:
@@ -87,6 +116,13 @@ class Worker:
         self.client = client
         self.pending = config.state_dir / f"{config.slot}.pending"
         self.tasks = {kind: resolve_task(kind) for kind in config.tasks}
+        self._manifests = {}
+        for kind, task in self.tasks.items():
+            if hasattr(task, "manifest"):
+                manifest = task_manifest(task, config.tasks[kind].settings)
+                if not config.resource.startswith(manifest.resource + ":"):
+                    raise ValueError("task requires a different resource")
+                self._manifests[kind] = manifest
         self._next = 0
         self._backends = None
         if "retarget" in config.tasks:
@@ -118,7 +154,9 @@ class Worker:
                 worker_id=cfg.worker_id,
                 resource=cfg.resource,
                 kinds=[kind],
-                asset_ids=list(cfg.tasks[kind].assets),
+                accepts_sources=list(cfg.tasks[kind].handoff),
+                asset_ids=[*cfg.tasks[kind].assets, *cfg.tasks[kind].handoff],
+                manifests={kind: self._manifests[kind].digest()} if kind in self._manifests else {},
             )
             try:
                 response = self.client.post("worker/claim", json=req.model_dump())
@@ -132,11 +170,22 @@ class Worker:
 
     def _execute(self, job: Job, token: str, seconds: int) -> Finish:
         cfg = self.config
+        from .capabilities import valid_plugin_options
+
         binding = cfg.tasks[job.kind]
+        manifest = self._manifests.get(job.kind)
+        if job.plugin_digest != (manifest.digest() if manifest else None) or (
+            manifest and not valid_plugin_options(manifest, job.options)
+        ):
+            return Finish(lease_token=token, status="failed", error_code="PLUGIN_MISMATCH")
         folder = directory(cfg.artifact_root, cfg.project, job.id)
         folder.mkdir(mode=0o700, parents=True, exist_ok=False)
         context = TaskContext(
-            binding.assets[job.asset_id], folder, job.options, binding.settings, cfg.resource
+            folder if job.source else binding.assets[job.asset_id],
+            folder,
+            job.options,
+            binding.settings,
+            cfg.resource,
         )
 
         def renew(body: Heartbeat) -> Job:
@@ -148,8 +197,34 @@ class Worker:
                 cfg.allocation is None or available(cfg.allocation, cfg.resource.split(":")[1])
             )
 
+        def prepare(ctx: TaskContext):
+            if job.source:
+                # Stage exactly the verified bytes, inside the lease, before invoking code.
+                source = directory(cfg.artifact_root, cfg.project, job.source.job_id)
+                artifact = job.source.artifact
+                if not artifact.id.endswith(".npz") or not has_space(
+                    cfg.artifact_root, cfg.min_free_bytes + artifact.size_bytes
+                ):
+                    raise ValueError("invalid handoff or insufficient storage")
+                data = snapshot(source, artifact, MAX_HANDOFF_BYTES)
+                incoming = folder / "incoming"
+                incoming.mkdir(mode=0o700)
+                path = incoming / artifact.id
+                with path.open("xb") as stream:
+                    stream.write(data)
+                del data
+                mode = binding.handoff[job.asset_id]
+                ctx = TaskContext(
+                    path if mode == "file" else incoming,
+                    folder,
+                    job.options,
+                    binding.settings,
+                    cfg.resource,
+                )
+            return self.tasks[job.kind](ctx)
+
         return execute(
-            self.tasks[job.kind],
+            prepare,
             context,
             Lease(token, seconds, renew, self.shutdown),
             device=cfg.allocation.gpu_uuid if cfg.allocation else "",

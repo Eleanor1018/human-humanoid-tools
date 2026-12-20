@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi.responses import FileResponse
@@ -16,7 +16,7 @@ from .auth import require_user_credential
 from .models import Credential, Identity, Kind, Name, ProjectPolicy, Settings
 from .paths import AbsolutePath
 
-_STATIC = Path(__file__).resolve().parents[1] / "web" / "static"
+_STATIC = Path(__file__).resolve().parent / "static"
 _DEFAULT_DOWNLOADS = [
     "motion.npz",
     "summary.json",
@@ -41,7 +41,16 @@ class Replay(BaseModel):
     trajectory: AbsolutePath | None = None
 
 
+class Instance(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project: Name
+    port: int = Field(ge=1024, le=65535)
+    channel: Literal["chromium", "chrome"] = "chromium"
+
+
 class Streaming(BaseModel):
+    applications: dict[Name, Instance] = Field(default_factory=dict)
+
     model_config = ConfigDict(extra="forbid")
     scenes: dict[Name, Replay] = Field(default_factory=dict)
     ice_servers: list[dict[str, Any]] = Field(default_factory=list, repr=False)
@@ -71,6 +80,17 @@ def build_app(settings: Workspace) -> FastAPI:
         return {
             **user.model_dump(),
             "rtc": settings.rtc is not None,
+            **(
+                {
+                    "applications": [
+                        name
+                        for name, spec in settings.rtc.applications.items()
+                        if spec.project == user.project
+                    ]
+                }
+                if settings.rtc and settings.rtc.applications
+                else {}
+            ),
             "replay": settings.rtc is not None and policy.replay_xml is not None,
             "downloads": policy.downloads,
             "backends": policy.backends,
@@ -120,6 +140,15 @@ def build_app(settings: Workspace) -> FastAPI:
             data = verified(who, scene_id[4:], "motion.npz", 128 * 1024**2)
             return Scene(xml=xml, trajectory=data, projects=(project,))
 
+        from hhtools.rtc.application import Application
+
+        apps = settings.rtc.applications
+        if (
+            any(a.project not in settings.projects for a in apps.values())
+            or len({a.port for a in apps.values()}) != len(apps)
+            or any(len(name) > 124 for name in apps)
+        ):
+            raise ValueError("each application needs one unique port and one known project")
         scenes = {}
         for name, spec in settings.rtc.scenes.items():
             if name.startswith("job-") or set(spec.projects).difference(settings.projects):
@@ -128,6 +157,9 @@ def build_app(settings: Workspace) -> FastAPI:
         app.include_router(
             create_rtc_router(
                 scenes=scenes,
+                applications={
+                    name: Application(**spec.model_dump()) for name, spec in apps.items()
+                },
                 authorize=_owner,
                 resolve_scene=resolve,
                 ice_servers=settings.rtc.ice_servers,
@@ -152,7 +184,7 @@ def build_app(settings: Workspace) -> FastAPI:
 
     @app.get("/hhtools-robot.svg")
     def logo() -> FileResponse:
-        return FileResponse(_STATIC / "hhtools-robot.svg")
+        return FileResponse(_STATIC.parents[1] / "web" / "static" / "hhtools-robot.svg")
 
     for name in ("assets", "icons"):
         app.mount(f"/{name}", StaticFiles(directory=_STATIC / name))

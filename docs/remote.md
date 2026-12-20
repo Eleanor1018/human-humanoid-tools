@@ -3,7 +3,9 @@
 A researcher can submit work from a laptop, close the tab and open the result on
 a phone. The controller owns jobs and credentials. Compute nodes make outbound
 requests for work in their assigned slots. The browser and [native mobile apps](../mobile/README.md) can start a separate
-WebRTC session to inspect a completed trajectory.
+WebRTC session to inspect a completed trajectory or
+[operate a dedicated HHTools WebUI](webrtc.md#stream-a-full-hhtools-instance).
+Agents can [discover and combine approved tasks](workspace-plugins.md) through MCP.
 
 | Component | Extension point | Guide |
 | --- | --- | --- |

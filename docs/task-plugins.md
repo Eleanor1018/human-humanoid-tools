@@ -2,6 +2,8 @@
 
 The [clip_stats example](../examples/plugins/clip_stats/hhtools_clip_stats.py) is an independently installed Python package. It reads one registered HHTools robot NPZ and returns one artifact, `stats.json`. It uses NumPy on an assigned CPU slot. The controller, worker and main HHTools package require no changes.
 
+For a complete agent-driven workflow see [workspace plugins](workspace-plugins.md).
+
 ## Install and check discovery
 
 Use a dedicated worker environment with HHTools remote support. From the HHTools repository, run these commands on the worker.
@@ -26,7 +28,7 @@ The [worker API](../hhtools/remote/tasks.py) calls `factory(context: TaskContext
 
 ## Authorize and submit
 
-Use the [remote deployment guide](remote-control.md) to provision user and worker credentials. In the controller's project policy, add `"clip_stats": ["dance-01"]` to the `tasks` map. If the policy also restricts `kinds` or `asset_ids`, include the new task and asset there. On the worker, map that identifier to the absolute path of a robot NPZ produced by a solver, for instance [the GMR example](solver-plugins.md).
+Use the [remote deployment guide](remote-control.md) to provision user and worker credentials. Run `.venv/bin/hhtools plugins tasks clip_stats` and merge its `plugins` map into the controller's project policy. In the same policy, add `"clip_stats": ["dance-01"]` to the `tasks` map. If the policy also restricts `kinds` or `asset_ids`, include the new task and asset there. On the worker, map that identifier to the absolute path of a robot NPZ produced by a solver, for instance [the GMR example](solver-plugins.md).
 
 The following worker configuration assumes that the assigned credential grants `cpu:0`, the artifact root exists, and the token is stored in a private file. Replace the example controller and paths with operator-controlled values.
 

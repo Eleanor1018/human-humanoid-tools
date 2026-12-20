@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -53,13 +54,74 @@ class Credential(Identity):
         return self
 
 
+class Link(_Model):
+    """One explicitly approved edge between a producer and a consumer binding."""
+
+    producer: Kind
+    artifact: Name = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.npz$")
+    consumer: Kind
+    asset_id: Name
+
+
+MAX_HANDOFF_BYTES = 128 * 1024**2
+
+
+class Manifest(_Model):
+    """Plain data only. Installing a worker package never grants project permission."""
+
+    title: str = Field(min_length=1, max_length=128)
+    version: Name
+    resource: Literal["cpu", "gpu"]
+    input_format: Name
+    outputs: dict[Name, Name]
+    options: dict[str, Any]
+
+    def digest(self) -> str:
+        wire = json.dumps(self.model_dump(), sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(wire.encode()).hexdigest()
+
+    @field_validator("options")
+    @classmethod
+    def local_schema(cls, schema: dict[str, Any]) -> dict[str, Any]:
+        from jsonschema import Draft202012Validator
+        from jsonschema.exceptions import SchemaError
+
+        if schema.get("type") != "object" or len(json.dumps(schema)) > 32768:
+            raise ValueError("expected a bounded JSON object schema")
+
+        def visit(node: Any) -> None:
+            if isinstance(node, list):
+                for item in node:
+                    visit(item)
+            elif isinstance(node, dict):
+                if any(
+                    k in node for k in ("$ref", "$dynamicRef", "$recursiveRef", "$id", "$schema")
+                ):
+                    raise ValueError("use inline schemas without references")
+                for value in node.values():
+                    visit(value)
+
+        visit(schema)
+        try:
+            Draft202012Validator.check_schema(schema)
+        except SchemaError as exc:
+            raise ValueError("invalid options schema") from exc
+        return schema
+
+
 class ProjectPolicy(_Model):
+    plugins: dict[Kind, Manifest] = Field(default_factory=dict)
+    links: list[Link] = Field(default_factory=list, max_length=256)
+
     kinds: list[Kind] | None = None
     asset_ids: list[Name] | None = None
     tasks: dict[Kind, list[Name]] | None = None
     backends: list[Kind] = Field(default_factory=list, max_length=64)
     max_queued: int = Field(default=1024, ge=1)
     max_running: int | None = Field(default=None, ge=1)
+
+    def plugin_digest(self, kind: str) -> str | None:
+        return self.plugins[kind].digest() if kind in self.plugins else None
 
     def permits_solver(self, options: dict[str, Any]) -> bool:
         if "backend" in options:
@@ -129,7 +191,20 @@ def _check_option(value: Any, depth: int) -> None:
         raise ValueError("invalid option type")
 
 
+class Artifact(_Model):
+    id: Name
+    sha256: Digest
+    size_bytes: int = Field(ge=0, lt=2**63)
+
+
+class Source(_Model):
+    job_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    artifact: Artifact
+
+
 class Submission(_Model):
+    source: Source | None = None
+
     kind: Kind
     asset_id: Name
     options: dict[str, Any] = Field(default_factory=dict)
@@ -143,13 +218,8 @@ class Submission(_Model):
         return value
 
 
-class Artifact(_Model):
-    id: Name
-    sha256: Digest
-    size_bytes: int = Field(ge=0, lt=2**63)
-
-
 class Job(Submission):
+    plugin_digest: Digest | None = None
     id: Name
     status: Status
     worker_id: Name | None
@@ -170,6 +240,8 @@ class JobList(_Model):
 
 
 class Claim(_Model):
+    manifests: dict[Kind, Digest] = Field(default_factory=dict, max_length=64)
+    accepts_sources: list[Name] = Field(default_factory=list, max_length=512)
     worker_id: Name
     resource: Resource
     kinds: list[Kind] = Field(min_length=1, max_length=64)

@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=72"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hhtools-supermimic"
+version = "1.0.0"
+requires-python = ">=3.12"
+dependencies = ["numpy>=1.26,<3"]
+
+[project.entry-points."hhtools.tasks.v1"]
+supermimic_prepare = "hhtools_supermimic:prepare"
+supermimic = "hhtools_supermimic:train"
+
+[tool.setuptools]
+py-modules = ["hhtools_supermimic"]

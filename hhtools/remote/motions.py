@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from .models import Kind, Name
+from .options import Retarget as _Options
 from .tasks import Invocation, TaskContext
 
 
@@ -29,12 +30,6 @@ class _Retarget(_Target):
         if backend not in self.alternatives:
             raise ValueError("solver is not configured on this worker")
         return self.alternatives[backend]
-
-
-class _Options(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    backend: Kind | None = None
-    limit_frames: int | None = Field(default=None, ge=1)
 
 
 def configured_backends(settings: dict[str, Any]) -> list[str]:

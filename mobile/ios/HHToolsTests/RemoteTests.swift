@@ -77,6 +77,12 @@ final class RemoteTests: XCTestCase {
         XCTAssertFalse(Pose(frame: 1, frames: 1, fps: 30, paused: true, azimuth: 1, elevation: 0, zoom: 1).valid)
     }
 
+    func testStreamChoices() throws {
+        let raw = #"{"scenes":["demo"],"applications":["Lab"],"iceServers":[]}"#
+        let config = try JSONDecoder().decode(SceneConfig.self, from: Data(raw.utf8))
+        XCTAssertEqual(config.choices, ["app-Lab", "demo"])
+    }
+
     func testBothIceURLRepresentations() throws {
         let raw = #"{"scenes":["demo"],"iceServers":[{"urls":"stun:a"},{"urls":["turn:b","turns:c"]}]}"#
         let config = try JSONDecoder().decode(SceneConfig.self, from: Data(raw.utf8))

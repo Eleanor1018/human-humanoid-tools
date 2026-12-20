@@ -61,3 +61,18 @@ def run_command(
         raise typer.BadParameter(str(exc)) from exc
     _save_teleop_trajectory(result, model, output, fmt, backend=backend)
     typer.echo(f"{backend} wrote {result.num_frames} frames to {output}")
+
+
+@app.command("tasks")
+def tasks_command(
+    names: list[str] = typer.Argument(..., help="Trusted installed task IDs."),
+    worker: Path | None = typer.Option(None, "--worker", exists=True, dir_okay=False),
+) -> None:
+    """Export a controller-ready JSON manifest for explicitly named worker plugins."""
+    from .remote import export_tasks
+
+    try:
+        plugins = export_tasks(names, worker)
+    except (ValueError, AttributeError, TypeError, KeyError, OSError) as exc:
+        raise typer.BadParameter("expected a unique installed task with a valid manifest") from exc
+    typer.echo(json.dumps({"plugins": plugins}, indent=2))

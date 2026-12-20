@@ -326,3 +326,64 @@ def test_reference_grid_is_visual_only(tmp_path):
                 assert (height < depth * eye.frustum_top / eye.frustum_near).all()
     finally:
         renderer.close()
+
+
+def test_application_registered_for_one_project():
+    from fastapi.testclient import TestClient
+
+    from hhtools.rtc.application import Application
+
+    def auth(user: str = fastapi.Header()) -> str:
+        return user
+
+    app = fastapi.FastAPI()
+    app.include_router(
+        create_rtc_router(
+            scenes={}, authorize=auth, applications={"Lab": Application("alpha", 8101)}
+        )
+    )
+    offer = {"type": "offer", "sdp": "invalid", "scene": "app-Lab"}
+    with TestClient(app) as client:
+        client.headers["user"] = "beta:test"
+        assert client.get("/config").json()["applications"] == []
+        assert client.post("/offer", json=offer).status_code == 404
+        client.headers["user"] = "alpha:test"
+        assert client.get("/config").json()["applications"] == ["Lab"]
+        assert client.post("/offer", json=offer).status_code == 400
+        assert client.post("/offer", json=offer | {"scene": "app-Foo"}).status_code == 404
+    with pytest.raises(ValueError, match="reserved"):
+        create_rtc_router(scenes={"app-Lab": Scene()}, authorize=auth)
+
+
+def test_application_input_limits():
+    from hhtools.rtc.application import ApplicationTrack
+
+    async def exercise():
+        track = ApplicationTrack()
+        for data in (
+            '{"type":"down","x":-2}',
+            '{"type":"move","y":2}',
+            '{"type":"keyDown","key":"F12"}',
+            '{"type":"text","text":"bad","command":"no"}',
+            b"bad",
+            "ping",
+        ):
+            track.control(data)
+        assert track._inputs.empty()
+        for kind in ("down", "move", "up", "reset"):
+            track.control(json.dumps({"type": kind, "x": 0.5, "y": 0.1}))
+            assert track._inputs.get_nowait().type == kind
+        track.control('{"type":"down"}')
+        for i in range(1001):
+            track.control(json.dumps({"type": "move", "x": i / 1000}))
+        track.control('{"type":"up"}')
+        assert track._inputs.get_nowait().type == "down"
+        assert track._inputs.get_nowait().x == 1
+        assert track._inputs.get_nowait().type == "up"
+        assert track.readyState == "live"
+        for _ in range(129):
+            track.control('{"type":"reset"}')
+        assert track.readyState == "ended"
+        await track.release()
+
+    asyncio.run(exercise())

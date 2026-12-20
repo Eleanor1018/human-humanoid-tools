@@ -1,6 +1,9 @@
 package org.roboparty.hhtools
 
 import android.content.Context
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import java.io.IOException
 import java.nio.ByteBuffer
 import kotlin.coroutines.resume
@@ -78,6 +81,30 @@ class ReplayStream(private val client: Remote, context: Context) {
     private val gathered = CompletableDeferred<Unit>()
     private val messages = Channel<String>(Channel.CONFLATED)
     private var pending = JSONObject()
+    var appReady by mutableStateOf(false)
+        private set
+    private var isApp = false
+    private val pointer = ArrayDeque<JSONObject>()
+
+    fun touch(type: String, x: Float, y: Float) {
+        if (!appReady) return
+        if (type == "move" && pointer.lastOrNull()?.optString("type") == type) pointer.removeLast()
+        if (pointer.size >= 64) {
+            messages.close(IOException())
+            return
+        }
+        pointer.addLast(JSONObject().put("type", type)
+            .put("x", x.coerceIn(0f, 1f)).put("y", y.coerceIn(0f, 1f)))
+    }
+
+    private fun receive(message: String, onPose: (Pose) -> Unit) {
+        if (isApp) {
+            require(JSONObject(message).getBoolean("ready"))
+            appReady = true
+        } else {
+            onPose(Pose.parse(message))
+        }
+    }
 
     fun send(vararg fields: Pair<String, Any>) {
         fields.forEach { (name, value) -> pending.put(name, value) }
@@ -137,15 +164,19 @@ class ReplayStream(private val client: Remote, context: Context) {
         launch {
             while (isActive) {
                 delay(33)
+                while (pointer.isNotEmpty() && transmit(pointer.first().toString())) {
+                    pointer.removeFirst()
+                }
                 if (pending.length() > 0 && transmit(pending.toString())) pending = JSONObject()
             }
         }
         while (isActive) {
-            onPose(Pose.parse(withTimeout(15_000) { messages.receive() }))
+            receive(withTimeout(15_000) { messages.receive() }, onPose)
         }
     }
 
     suspend fun play(scene: String, config: JSONObject, onPose: (Pose) -> Unit) {
+        isApp = scene.startsWith("app-")
         val ice = servers(config)
         val context = view.context.applicationContext
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context)
@@ -185,7 +216,7 @@ class ReplayStream(private val client: Remote, context: Context) {
                 val video = pc.receivers.mapNotNull { it.track() as? VideoTrack }.single()
                 track = video
                 video.addSink(view)
-                onPose(Pose.parse(messages.receive()))
+                receive(messages.receive(), onPose)
             }
             listen(control, onPose)
         } finally {

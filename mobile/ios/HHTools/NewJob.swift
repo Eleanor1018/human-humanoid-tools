@@ -2,6 +2,7 @@ import SwiftUI
 
 struct NewJob: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let workspace: Workspace
     let onCreated: (Job) -> Void
     @State private var draft: JobDraft
@@ -37,8 +38,15 @@ struct NewJob: View {
                     }
                 }
                 options
-                if let error { Text(error).foregroundStyle(.red) }
+                if let error {
+                    Section {
+                        Text(error)
+                            .foregroundStyle(.red)
+                    }
+                }
             }
+            .formStyle(.grouped)
+            .scrollDismissesKeyboard(.interactively)
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
             .disabled(busy)
@@ -47,12 +55,15 @@ struct NewJob: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }.disabled(busy)
+                    Button("取消") { dismiss() }
+                        .disabled(busy)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    if busy { ProgressView() }
-                    else {
-                        Button("提交") { Task { await submit() } }.disabled(draft.asset.isEmpty)
+                    if busy {
+                        ProgressView()
+                    } else {
+                        Button("提交") { Task { await submit() } }
+                            .disabled(draft.asset.isEmpty)
                     }
                 }
             }
@@ -89,7 +100,9 @@ struct NewJob: View {
             }
         default:
             Section("参数（JSON）") {
-                TextEditor(text: $draft.custom).font(.body.monospaced()).frame(minHeight: 130)
+                TextEditor(text: $draft.custom)
+                    .font(.body.monospaced())
+                    .frame(minHeight: 130)
             }
         }
     }
@@ -97,7 +110,7 @@ struct NewJob: View {
     private func entry(_ title: String, _ value: Binding<String>, prompt: String = "") -> some View {
         LabeledContent(title) {
             TextField(title, text: value, prompt: Text(prompt))
-                .multilineTextAlignment(.trailing)
+                .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .trailing)
         }
     }
 
@@ -121,19 +134,41 @@ private struct AssetPicker: View {
     @Binding var selection: String
     @State private var query = ""
 
+    private var filtered: [String] {
+        assets.filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }
+    }
+
     var body: some View {
-        List(assets.filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }, id: \.self) { id in
-            Button {
-                selection = id
-                dismiss()
-            } label: {
-                HStack {
-                    Text(id).foregroundStyle(.primary)
-                    Spacer()
-                    if id == selection { Image(systemName: "checkmark").foregroundStyle(.blue) }
+        List {
+            if !filtered.isEmpty {
+                Section {
+                    ForEach(filtered, id: \.self) { id in
+                        Button {
+                            selection = id
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Text(id)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                if id == selection {
+                                    Image(systemName: "checkmark")
+                                        .fontWeight(.semibold)
+                                        .foregroundStyle(.tint)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                        }
+                        .accessibilityAddTraits(id == selection ? .isSelected : AccessibilityTraits())
+                    }
                 }
             }
-            .buttonStyle(.plain)
+        }
+        .listStyle(.insetGrouped)
+        .overlay {
+            if filtered.isEmpty && !query.isEmpty {
+                ContentUnavailableView.search(text: query)
+            }
         }
         .searchable(text: $query, prompt: "搜索资产")
         .navigationTitle("资产")

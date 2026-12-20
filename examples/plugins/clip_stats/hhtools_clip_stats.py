@@ -144,3 +144,13 @@ if __name__ == "__main__":
     payload = json.dumps(summarize(Path(sys.argv[1])), allow_nan=False, indent=2)
     with (Path(sys.argv[2]) / _OUTPUT).open("x", encoding="utf-8") as out:
         out.write(payload + "\n")
+
+
+factory.manifest = {
+    "title": "Robot motion statistics",
+    "version": "1.0.0",
+    "resource": "cpu",
+    "input_format": "robot.v1",
+    "outputs": {"stats.json": "summary"},
+    "options": {"type": "object", "additionalProperties": False},
+}

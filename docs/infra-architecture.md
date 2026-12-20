@@ -8,8 +8,8 @@ small, project-scoped API to the browser. A supported deployment uses a single
 controller, its own local SQLite database and private shared artifact storage.
 
 ```text
-browser ── HTTPS ──► workspace ──► durable jobs + hashed receipts
-    └──── WebRTC ──► optional MuJoCo renderer      ▲
+clients ── HTTPS ──► workspace ──► durable jobs + hashed receipts
+    └──── WebRTC ──► MuJoCo or dedicated WebUI      ▲
                                          claim / renew / finish
                                                  │
                               assigned CPU or GPU worker
@@ -51,7 +51,12 @@ browser ── HTTPS ──► workspace ──► durable jobs + hashed receipt
   connections. [aiortc](https://aiortc.readthedocs.io/en/latest/examples.html)
   handles ICE, DTLS, media and data channels. No private media protocol.
 - Reuse the existing React controls, locale conventions, typography and palette.
-  The remote entry page ships alongside the local page and loads independently.
+  The classic local application and the remote console build into separate
+  package directories. A second Vite entry point keeps the local assets stable.
+- [Agent tools](workspace-plugins.md) use the same authenticated API and artifact
+  receipts as human operators. Manifests carry no worker secrets. The optional
+  [application viewer](webrtc.md) grants the WebUI account's full access and
+  requires an isolated instance for each trusted project.
 - Retain the [PartyMimic](https://github.com/Roboparty/PartyMimic) training CLI and
   native resume format. A task plugin builds an argv and names its outputs.
   An executor owns process groups, cancellation, heartbeats and receipts.

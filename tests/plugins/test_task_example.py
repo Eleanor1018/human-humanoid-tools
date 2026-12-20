@@ -210,7 +210,12 @@ def test_install_discover_execute_and_verify_receipt(tmp_path, monkeypatch):
     settings = Settings(
         database=tmp_path / "jobs.sqlite",
         credentials=credentials,
-        projects={"demo": {"tasks": {"clip_stats": ["walk"]}}},
+        projects={
+            "demo": {
+                "tasks": {"clip_stats": ["walk"]},
+                "plugins": {"clip_stats": next(iter(matches)).load().manifest},
+            }
+        },
     )
     output = tmp_path / "results"
     output.mkdir()

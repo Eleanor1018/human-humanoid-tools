@@ -16,6 +16,8 @@ assert spec is not None and spec.loader is not None
 verifier = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verifier)
 
+STATIC_ENTRIES = ("hhtools/web/static/index.html", "hhtools/remote/static/remote.html")
+
 
 def _wheel(
     path: Path,
@@ -24,10 +26,10 @@ def _wheel(
     corrupt: str = "",
     extra: dict[str, bytes] | None = None,
 ) -> Path:
-    static_root = REPO / "hhtools" / "web" / "static"
     static_files = {
         file.relative_to(REPO).as_posix(): file.read_bytes()
-        for file in sorted(static_root.rglob("*"))
+        for entry in STATIC_ENTRIES
+        for file in sorted((REPO / entry).parent.rglob("*"))
         if file.is_file()
     }
     files = {
@@ -47,7 +49,7 @@ def _wheel(
     return path
 
 
-def test_accepts_matching_numerical_resources(tmp_path: Path) -> None:
+def test_accepts_matching_numerical_and_static_resources(tmp_path: Path) -> None:
     verifier.verify_wheel(_wheel(tmp_path / "complete.whl"))
 
 
@@ -63,18 +65,48 @@ def test_rejects_changed_numerical_resource(tmp_path: Path, name: str) -> None:
         verifier.verify_wheel(_wheel(tmp_path / "corrupt.whl", corrupt=name))
 
 
-def test_rejects_stale_web_static_asset(tmp_path: Path) -> None:
-    with pytest.raises(SystemExit, match="stale or unexpected Web static files"):
-        verifier.verify_wheel(
-            _wheel(
-                tmp_path / "stale.whl",
-                extra={"hhtools/web/static/assets/index-STALE123.js": b"console.log(1)"},
-            )
-        )
+@pytest.mark.parametrize("name", STATIC_ENTRIES)
+def test_rejects_missing_static_entry(tmp_path: Path, name: str) -> None:
+    with pytest.raises(SystemExit, match="missing required files"):
+        verifier.verify_wheel(_wheel(tmp_path / "missing-entry.whl", omit=name))
 
 
-def test_rejects_changed_web_static_asset(tmp_path: Path) -> None:
-    with pytest.raises(SystemExit, match="Web static file differs from source"):
-        verifier.verify_wheel(
-            _wheel(tmp_path / "stale-index.whl", corrupt="hhtools/web/static/index.html")
-        )
+@pytest.mark.parametrize(
+    "name",
+    [
+        "hhtools/web/static/icons/sidebar/motion.svg",
+        "hhtools/remote/static/icons/hhtools-motion.svg",
+    ],
+)
+def test_rejects_missing_static_asset(tmp_path: Path, name: str) -> None:
+    with pytest.raises(SystemExit, match="missing .* static files"):
+        verifier.verify_wheel(_wheel(tmp_path / "missing-asset.whl", omit=name))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "hhtools/web/static/assets/index-STALE123.js",
+        "hhtools/remote/static/assets/remote-STALE123.js",
+        "hhtools/web/static/remote.html",
+    ],
+)
+def test_rejects_stale_static_asset(tmp_path: Path, name: str) -> None:
+    with pytest.raises(SystemExit, match="stale or unexpected .* static files"):
+        verifier.verify_wheel(_wheel(tmp_path / "stale.whl", extra={name: b"stale"}))
+
+
+@pytest.mark.parametrize("name", STATIC_ENTRIES)
+def test_rejects_changed_static_entry(tmp_path: Path, name: str) -> None:
+    with pytest.raises(SystemExit, match="static file differs from source"):
+        verifier.verify_wheel(_wheel(tmp_path / "stale-entry.whl", corrupt=name))
+
+
+@pytest.mark.parametrize("name", STATIC_ENTRIES)
+def test_rejects_duplicate_static_entry(tmp_path: Path, name: str) -> None:
+    # A matching last entry would mask the stale first copy in ZipFile.read(name).
+    wheel = _wheel(tmp_path / "duplicate.whl", corrupt=name)
+    with ZipFile(wheel, "a") as archive, pytest.warns(UserWarning, match="Duplicate name"):
+        archive.writestr(name, (REPO / name).read_bytes())
+    with pytest.raises(SystemExit, match="duplicate .* static file"):
+        verifier.verify_wheel(wheel)

@@ -19,6 +19,8 @@ struct SceneConfig: Decodable {
     }
 
     let scenes: [String]
+    let applications: [String]?
+    var choices: [String] { (applications ?? []).map { "app-" + $0 } + scenes }
     let iceServers: [Server]
 }
 
@@ -65,12 +67,22 @@ final class ReplaySession: NSObject, ObservableObject {
     @Published private(set) var track: RTCVideoTrack?
     @Published private(set) var error: String?
     @Published private(set) var active = false
+    @Published private(set) var appReady = false
+    private var isApp = false
+    private struct AppStatus: Decodable { let ready: Bool }
+    private struct Pointer: Encodable {
+        let type: String
+        let x: Double
+        let y: Double
+    }
     private var peer: RTCPeerConnection?
     private var channel: RTCDataChannel?
     private var release: (() -> Void)?
     private var heartbeat: Task<Void, Never>?
     private var flush: Task<Void, Never>?
     private var pending = Control()
+    private var lastMove: Data?
+    private var moveTimer: Task<Void, Never>?
     private var deadline = ContinuousClock.now
 
     private static let factory: RTCPeerConnectionFactory = {
@@ -81,6 +93,7 @@ final class ReplaySession: NSObject, ObservableObject {
 
     func start(client: RemoteClient, config: SceneConfig, scene: String) {
         guard !active, !client.closed, !scene.isEmpty else { return }
+        isApp = scene.hasPrefix("app-")
         active = true
         error = nil
         let settings = RTCConfiguration()
@@ -144,6 +157,8 @@ final class ReplaySession: NSObject, ObservableObject {
 
     func stop() {
         active = false
+        appReady = false
+        isApp = false
         release?()
         release = nil
         heartbeat?.cancel()
@@ -151,6 +166,9 @@ final class ReplaySession: NSObject, ObservableObject {
         flush?.cancel()
         flush = nil
         pending = Control()
+        moveTimer?.cancel()
+        moveTimer = nil
+        lastMove = nil
         channel?.delegate = nil
         channel?.close()
         channel = nil
@@ -164,6 +182,7 @@ final class ReplaySession: NSObject, ObservableObject {
     private func fail(_ reason: Error = RemoteError.stream) {
         stop()
         switch reason as? RemoteError {
+        case .http(409): error = "应用正在使用中"
         case .http(429): error = "回放名额已满，请稍后重试"
         case .http(503): error = "此场景暂时无法渲染"
         case .http(404): error = "暂无可用回放"
@@ -174,6 +193,32 @@ final class ReplaySession: NSObject, ObservableObject {
     private func send(_ bytes: Data) -> Bool {
         guard let channel, channel.readyState == .open, channel.bufferedAmount < 16_384 else { return false }
         return channel.sendData(RTCDataBuffer(data: bytes, isBinary: false))
+    }
+
+    func touch(_ type: String, point: CGPoint, size: CGSize) {
+        guard appReady, size.width > 0, size.height > 0 else { return }
+        let pointer = Pointer(type: type, x: min(1, max(0, point.x / size.width)),
+                              y: min(1, max(0, point.y / size.height)))
+        guard let data = try? JSONEncoder().encode(pointer) else { return }
+        if type == "move" {
+            lastMove = data
+            guard moveTimer == nil else { return }
+            moveTimer = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(33))
+                guard !Task.isCancelled else { return }
+                self?.flushMove()
+            }
+        } else {
+            flushMove()
+            if !send(data) { fail() }
+        }
+    }
+
+    private func flushMove() {
+        moveTimer?.cancel()
+        moveTimer = nil
+        if let lastMove { _ = send(lastMove) }
+        lastMove = nil
     }
 
     func update(_ change: Control) {
@@ -216,6 +261,15 @@ extension ReplaySession: RTCPeerConnectionDelegate, RTCDataChannelDelegate {
         let bytes = buffer.data
         Task { @MainActor in
             guard self.channel === channel else { return }
+            if self.isApp {
+                guard (try? JSONDecoder().decode(AppStatus.self, from: bytes))?.ready == true else {
+                    self.fail()
+                    return
+                }
+                self.deadline = .now + .seconds(15)
+                self.appReady = true
+                return
+            }
             guard let pose = try? JSONDecoder().decode(Pose.self, from: bytes), pose.valid else {
                 self.fail()
                 return

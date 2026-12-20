@@ -49,6 +49,7 @@ function gatherIce(pc: RTCPeerConnection, signal: AbortSignal) {
 /** Own all resources for one click, including an offer that has not completed yet. */
 export class RtcClient {
   private pc?: RTCPeerConnection;
+  private media?: MediaStream;
   private channel?: RTCDataChannel;
   private id?: string;
   private controller = new AbortController();
@@ -81,7 +82,8 @@ export class RtcClient {
     };
     pc.ontrack = ({ track }) => {
       if (signal.aborted) return;
-      this.video.srcObject = new MediaStream([track]);
+      this.media = new MediaStream([track]);
+      this.video.srcObject = this.media;
       void this.video.play().catch(this.fail);
       track.onended = this.fail;
     };
@@ -147,6 +149,13 @@ export class RtcClient {
     }, 33);
   }
 
+  input(message: object) {
+    const channel = this.channel;
+    if (channel?.readyState !== "open") return;
+    if (channel.bufferedAmount > 65536) return this.fail();
+    channel.send(JSON.stringify(message));
+  }
+
   private release() {
     if (!this.id) return;
     const url = this.url + "/sessions/" + encodeURIComponent(this.id);
@@ -162,7 +171,7 @@ export class RtcClient {
     window.clearTimeout(this.flush);
     this.channel?.close();
     this.pc?.close();
-    this.video.srcObject = null;
+    if (this.video.srcObject === this.media) this.video.srcObject = null;
     this.release();
   }
 }

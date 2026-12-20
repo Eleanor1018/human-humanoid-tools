@@ -8,20 +8,18 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -38,14 +36,7 @@ class MainActivity : ComponentActivity() {
                 ?.forEach { it.delete() }
         }
         setContent {
-            MaterialTheme(
-                colorScheme = lightColorScheme(
-                    primary = Blue, onPrimary = Color.White, background = Color.White,
-                    surface = Color.White, onSurface = Ink, onBackground = Ink,
-                    surfaceContainerLow = Fog, surfaceContainerHigh = Fog,
-                    onSurfaceVariant = Muted, error = Red,
-                )
-            ) {
+            HHToolsTheme {
                 Surface(Modifier.fillMaxSize()) {
                     App(viewModel())
                 }
@@ -162,15 +153,10 @@ class WorkspaceModel : ViewModel() {
 private fun App(model: WorkspaceModel) {
     val client = model.client
     val catalog = model.catalog
-    Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding(),
-        contentAlignment = Alignment.TopCenter) {
-        Box(Modifier.widthIn(max = 660.dp).fillMaxSize().padding(horizontal = 22.dp)) {
-            if (client == null || catalog == null) {
-                SignIn(model)
-            } else {
-                key(client) { Workspace(model, client, catalog) }
-            }
-        }
+    if (client == null || catalog == null) {
+        SignIn(model)
+    } else {
+        key(client) { Workspace(model, client, catalog) }
     }
 }
 
@@ -178,30 +164,58 @@ private fun App(model: WorkspaceModel) {
 private fun SignIn(model: WorkspaceModel) {
     var token by remember { mutableStateOf("") }
     val busy = model.client != null
-    Column(
-        Modifier.fillMaxHeight().verticalScroll(rememberScrollState()).padding(vertical = 28.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Box(Modifier.size(76.dp).clip(RoundedCornerShape(18.dp))) {
-            Image(painterResource(R.drawable.ic_launcher_background), null, Modifier.fillMaxSize())
-            Image(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.fillMaxSize().scale(1.42f))
-        }
-        Spacer(Modifier.height(14.dp))
-        Text("HHTools", fontWeight = FontWeight.Bold, fontSize = 33.sp, letterSpacing = (-1).sp)
-        Spacer(Modifier.height(40.dp))
-        Group {
-            Entry("服务器", model.address, { model.address = it },
-                "https://", KeyboardType.Uri, enabled = !busy)
-            DividerLine()
-            Entry("访问令牌", token, { token = it }, "必填", KeyboardType.Password, enabled = !busy)
-        }
-        Notice(model.error)
-        Spacer(Modifier.height(20.dp))
-        Primary("连接", busy, enabled = token.isNotBlank() && model.address.isNotBlank()) {
+    val ready = token.isNotBlank() && model.address.isNotBlank()
+    fun submit() {
+        if (!busy && ready) {
             model.connect(token)
             token = ""
         }
-        Spacer(Modifier.height(52.dp))
+    }
+    Scaffold(contentWindowInsets = WindowInsets.safeDrawing) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Column(
+                modifier = Modifier.widthIn(max = 440.dp).fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box(Modifier.size(72.dp).clip(CircleShape)) {
+                    Image(painterResource(R.drawable.ic_launcher_background), null, Modifier.fillMaxSize())
+                    Image(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.fillMaxSize().scale(1.42f))
+                }
+                Spacer(Modifier.height(16.dp))
+                Text("HHTools", style = MaterialTheme.typography.headlineLarge)
+                Spacer(Modifier.height(32.dp))
+                InputField(
+                    title = "服务器",
+                    value = model.address,
+                    onChange = { model.address = it },
+                    placeholder = "https://",
+                    type = KeyboardType.Uri,
+                    imeAction = ImeAction.Next,
+                    enabled = !busy,
+                )
+                Spacer(Modifier.height(12.dp))
+                InputField(
+                    title = "访问令牌",
+                    value = token,
+                    onChange = { token = it },
+                    placeholder = "必填",
+                    type = KeyboardType.Password,
+                    imeAction = ImeAction.Done,
+                    onDone = ::submit,
+                    enabled = !busy,
+                )
+                Notice(model.error)
+                Spacer(Modifier.height(20.dp))
+                PrimaryButton("连接", busy = busy, enabled = ready, onClick = ::submit)
+            }
+        }
     }
 }

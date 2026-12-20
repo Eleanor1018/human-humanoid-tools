@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=72"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hhtools-umr"
+version = "1.0.0"
+requires-python = ">=3.12"
+dependencies = ["numpy>=1.26,<3", "mujoco>=3.1"]
+
+[project.entry-points."hhtools.tasks.v1"]
+umr = "hhtools_umr:retarget"
+
+[tool.setuptools]
+py-modules = ["hhtools_umr"]

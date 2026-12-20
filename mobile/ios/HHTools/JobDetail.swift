@@ -5,6 +5,7 @@ struct JobDetail: View {
     let id: String
     let onChanged: (Job) -> Void
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var job: Job?
     @State private var updateError: String?
     @State private var actionError: String?
@@ -25,31 +26,59 @@ struct JobDetail: View {
     var body: some View {
         List {
             if let updateError {
-                Button { Task { await refresh() } } label: {
-                    Label(updateError, systemImage: "arrow.clockwise")
+                Section {
+                    Button { Task { await refresh() } } label: {
+                        Label(updateError, systemImage: "arrow.clockwise")
+                    }
                 }
             }
             if let job {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(job.asset_id).font(.title2.bold()).textSelection(.enabled)
-                        HStack {
-                            Text(taskTitle(job.kind)).foregroundStyle(.secondary)
-                            Spacer()
-                            Status(job: job)
+                        Text(job.asset_id)
+                            .font(.title2.bold())
+                            .textSelection(.enabled)
+                        if dynamicTypeSize.isAccessibilitySize {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(taskTitle(job.kind))
+                                    .foregroundStyle(.secondary)
+                                Status(job: job)
+                            }
+                        } else {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(taskTitle(job.kind))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Status(job: job)
+                            }
                         }
                         if job.status == .running || job.status == .cancelling {
                             ProgressView(value: job.progress)
-                            HStack {
-                                Text(job.stage == "verifying" ? "正在校验" : (job.stage ?? "进度"))
-                                Spacer()
-                                Text(job.progress, format: .percent.precision(.fractionLength(1))).monospacedDigit()
+                            if dynamicTypeSize.isAccessibilitySize {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(job.stage == "verifying" ? "正在校验" : (job.stage ?? "进度"))
+                                    Text(job.progress, format: .percent.precision(.fractionLength(1)))
+                                        .monospacedDigit()
+                                }
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            } else {
+                                HStack {
+                                    Text(job.stage == "verifying" ? "正在校验" : (job.stage ?? "进度"))
+                                    Spacer()
+                                    Text(job.progress, format: .percent.precision(.fractionLength(1)))
+                                        .monospacedDigit()
+                                }
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
                             }
-                            .font(.subheadline).foregroundStyle(.secondary)
                         }
-                        if let error = job.error_code { Text(error).foregroundStyle(.red) }
+                        if let error = job.error_code {
+                            Text(error)
+                                .foregroundStyle(.red)
+                        }
                     }
-                    .padding(.vertical, 5)
+                    .padding(.vertical, 4)
                     if let scene = workspace.catalog.scene(for: job) {
                         Button("播放动作", systemImage: "play.fill") { replay = true }
                             .sheet(isPresented: $replay) {
@@ -57,7 +86,12 @@ struct JobDetail: View {
                             }
                     }
                 }
-                if let actionError { Text(actionError).foregroundStyle(.red) }
+                if let actionError {
+                    Section {
+                        Text(actionError)
+                            .foregroundStyle(.red)
+                    }
+                }
                 if !job.artifacts.isEmpty {
                     Section("文件") {
                         ForEach(job.artifacts) { file in fileRow(job, file) }
@@ -68,16 +102,20 @@ struct JobDetail: View {
                         ForEach(job.metrics.keys.sorted(), id: \.self) { key in
                             if let value = job.metrics[key] {
                                 LabeledContent(key, value: value.formatted(.number.precision(.significantDigits(1...6))))
+                                    .monospacedDigit()
                             }
                         }
                     }
                 }
                 Section("任务信息") {
-                    LabeledContent("任务 ID", value: job.id).textSelection(.enabled)
+                    LabeledContent("任务 ID", value: job.id)
+                        .textSelection(.enabled)
                     LabeledContent("节点", value: job.worker_id ?? "—")
                     LabeledContent("计算资源", value: job.resource ?? "—")
                     LabeledContent("提交时间", value: timestamp(job.created_at))
+                        .monospacedDigit()
                     LabeledContent("更新时间", value: timestamp(job.updated_at))
+                        .monospacedDigit()
                     if !job.options.isEmpty {
                         DisclosureGroup("参数") {
                             ForEach(job.options.keys.sorted(), id: \.self) { key in
@@ -87,14 +125,22 @@ struct JobDetail: View {
                     }
                 }
                 if job.cancellable {
-                    Button("取消任务", role: .destructive) { showCancel = true }
-                        .disabled(cancelling)
-                        .confirmationDialog("确定取消此任务？", isPresented: $showCancel, titleVisibility: .visible) {
-                            Button("取消任务", role: .destructive) { Task { await cancel() } }
-                            Button("保留任务", role: .cancel) {}
-                        }
+                    Section {
+                        Button("取消任务", role: .destructive) { showCancel = true }
+                            .disabled(cancelling)
+                    }
                 }
-            } else if updateError == nil { ProgressView() }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .overlay {
+            if job == nil && updateError == nil {
+                ProgressView()
+            }
+        }
+        .confirmationDialog("确定取消此任务？", isPresented: $showCancel, titleVisibility: .visible) {
+            Button("取消任务", role: .destructive) { Task { await cancel() } }
+            Button("保留任务", role: .cancel) {}
         }
         .navigationTitle("任务详情")
         .navigationBarTitleDisplayMode(.inline)
@@ -120,22 +166,30 @@ struct JobDetail: View {
     private func fileRow(_ job: Job, _ file: Artifact) -> some View {
         DisclosureGroup {
             VStack(alignment: .leading, spacing: 4) {
-                Text("SHA-256").font(.caption).foregroundStyle(.secondary)
-                Text(file.sha256).font(.caption.monospaced()).textSelection(.enabled)
+                Text("SHA-256")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(file.sha256)
+                    .font(.footnote.monospaced())
+                    .textSelection(.enabled)
             }
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(file.id)
                     Text(ByteCountFormatter.string(fromByteCount: file.size_bytes, countStyle: .file))
-                        .foregroundStyle(.secondary).font(.caption)
+                        .foregroundStyle(.secondary)
+                        .font(.footnote)
                 }
                 Spacer()
                 if job.status == .succeeded && workspace.catalog.downloads.contains(file.id) {
-                    if downloadID == file.id { ProgressView() }
-                    else {
+                    if downloadID == file.id {
+                        ProgressView()
+                    } else {
                         Button { save(job, file) } label: {
-                            Image(systemName: "square.and.arrow.down").frame(width: 44, height: 44)
+                            Image(systemName: "square.and.arrow.down")
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.borderless)
                         .accessibilityLabel("保存 \(file.id)")

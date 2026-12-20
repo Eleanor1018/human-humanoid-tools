@@ -72,7 +72,7 @@ All of them share the same motion, robot, and retargeting core.
 | **WebUI** | Interactive work on a workstation or server | `uv run hhtools web` |
 | **CLI** | Large datasets, SSH, and scripts | `uv run hhtools ...` |
 | **Agent** | Scripted H2R, scene-free R2R, and batch jobs (a subset of the WebUI) | [`hhtools agent` / `hhtools-mcp`](docs/agent.md) |
-| **Remote workspace** | Submit jobs and replay results in a browser or native app | [Setup](docs/remote.md) · [iOS and Android](mobile/README.md) |
+| **Remote workspace** | Submit jobs and replay results in a browser or native app | [Setup](docs/remote.md) · [iOS and Android](mobile/README.md) · [Agent and task plugins](docs/workspace-plugins.md) · [Application streaming](docs/webrtc.md) |
 
 ## Documentation
 

@@ -85,10 +85,13 @@ web = [
     "osqp>=0.6",
 ]
 remote = [
+    "jsonschema>=4.21,<5",
     "fastapi>=0.111",
     "uvicorn[standard]>=0.30",
     "httpx>=0.27,<1",
 ]
+workspace-agent = ["hhtools[remote]", "mcp>=2.1.1,<3"]
+stream = ["hhtools[rtc]", "playwright>=1.51,<2"]
 rtc = [
     "hhtools[remote]",
     "aiortc>=1.14,<2",
@@ -167,6 +170,7 @@ all = [
 [project.scripts]
 hhtools = "hhtools.cli.main:app"
 hhtools-mcp = "hhtools.mcp.server:main"
+hhtools-workspace-mcp = "hhtools.remote.agent:main"
 
 [project.urls]
 Homepage = "https://github.com/Roboparty/human-humanoid-tools"
@@ -193,6 +197,8 @@ hhtools = [
     "data/reference_poses/*.npz",
     "web/static/*",
     "web/static/**/*",
+    "remote/static/*",
+    "remote/static/**/*",
 ]
 
 [tool.setuptools.dynamic]

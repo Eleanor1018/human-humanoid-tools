@@ -9,6 +9,7 @@ struct JobList: View {
     let workspace: Workspace
     let signOut: () -> Void
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var sheet: Sheet?
     @State private var jobs: [Job] = []
     @State private var page = 0
@@ -25,28 +26,52 @@ struct JobList: View {
         NavigationStack(path: $path) {
             List {
                 if let error {
-                    Button { Task { await refresh() } } label: {
-                        Label(error, systemImage: "arrow.clockwise").font(.subheadline)
+                    Section {
+                        Button { Task { await refresh() } } label: {
+                            Label(error, systemImage: "arrow.clockwise")
+                        }
                     }
                 }
-                ForEach(jobs) { job in
-                    NavigationLink(value: job.id) {
-                        JobRow(job: job)
+                if !jobs.isEmpty {
+                    Section {
+                        ForEach(jobs) { job in
+                            NavigationLink(value: job.id) {
+                                JobRow(job: job)
+                            }
+                        }
                     }
                 }
                 if page > 0 || more {
-                    HStack {
-                        Button("上一页") { move(to: page - 1) }.disabled(page == 0)
-                        Spacer()
-                        Text("第 \(page + 1) 页").font(.subheadline).foregroundStyle(.secondary)
-                        Spacer()
-                        Button("下一页") { move(to: page + 1) }.disabled(!more)
+                    Section {
+                        if dynamicTypeSize.isAccessibilitySize {
+                            Button("上一页") { move(to: page - 1) }
+                                .disabled(page == 0)
+                            Button("下一页") { move(to: page + 1) }
+                                .disabled(!more)
+                        } else {
+                            HStack {
+                                Button("上一页") { move(to: page - 1) }
+                                    .disabled(page == 0)
+                                Spacer()
+                                Text("第 \(page + 1) 页")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                                Spacer()
+                                Button("下一页") { move(to: page + 1) }
+                                    .disabled(!more)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    } footer: {
+                        if dynamicTypeSize.isAccessibilitySize {
+                            Text("第 \(page + 1) 页")
+                                .monospacedDigit()
+                        }
                     }
-                    .buttonStyle(.borderless)
-                    .listRowSeparator(.hidden)
                 }
             }
-            .listStyle(.plain)
+            .listStyle(.insetGrouped)
             .overlay {
                 if jobs.isEmpty && error == nil {
                     if loaded {
@@ -55,10 +80,12 @@ struct JobList: View {
                         } actions: {
                             if canCreate {
                                 Button("新建任务") { sheet = .newJob }
-                                    .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+                                    .buttonStyle(.borderedProminent)
                             }
                         }
-                    } else { ProgressView() }
+                    } else {
+                        ProgressView()
+                    }
                 }
             }
             .navigationTitle("任务")
@@ -71,15 +98,12 @@ struct JobList: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("账户", systemImage: "person.crop.circle") { sheet = .account }
                 }
-                if workspace.catalog.rtc {
-                    ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if workspace.catalog.rtc {
                         Button("场景回放", systemImage: "play.rectangle") { sheet = .scenes }
                     }
-                }
-                if canCreate {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    if canCreate {
                         Button("新建任务", systemImage: "plus") { sheet = .newJob }
-                            .foregroundStyle(.blue)
                     }
                 }
             }
@@ -142,24 +166,39 @@ struct Status: View {
     private var color: Color {
         switch job.status {
         case .running: .blue
+        case .succeeded: .green
         case .failed: .red
         case .lost, .cancelling: .orange
-        default: .secondary
+        case .queued, .cancelled: .secondary
+        }
+    }
+
+    private var icon: String {
+        switch job.status {
+        case .queued: "clock"
+        case .running: "play.circle.fill"
+        case .cancelling: "xmark.circle"
+        case .cancelled: "minus.circle"
+        case .lost: "exclamationmark.triangle.fill"
+        case .succeeded: "checkmark.circle.fill"
+        case .failed: "xmark.circle.fill"
         }
     }
 
     var body: some View {
         HStack(spacing: 4) {
-            if job.status == .succeeded { Image(systemName: "checkmark.circle") }
+            Image(systemName: icon)
+                .imageScale(.small)
+                .accessibilityHidden(true)
             Text(job.status.title)
         }
         .font(.subheadline)
         .foregroundStyle(color)
-        .fixedSize()
     }
 }
 
 private struct JobRow: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let job: Job
 
     private var icon: String {
@@ -174,30 +213,59 @@ private struct JobRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 14) {
-            Image(systemName: icon)
-                .font(.title3).foregroundStyle(.secondary)
-                .frame(width: 44, height: 44)
-                .background(Color(.secondarySystemBackground), in: .rect(cornerRadius: 13))
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(job.asset_id).font(.headline).lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 4)
+        Label {
+            VStack(alignment: .leading, spacing: 4) {
+                if dynamicTypeSize.isAccessibilitySize {
+                    Text(job.asset_id)
+                        .font(.headline)
                     Status(job: job)
-                }
-                HStack(spacing: 6) {
-                    Text(taskTitle(job.kind)).lineLimit(1)
-                    Text("·")
-                    Text(Date(timeIntervalSince1970: job.created_at), format: .dateTime.month().day().hour().minute())
-                    if job.status == .running {
-                        Spacer()
-                        Text(job.progress, format: .percent.precision(.fractionLength(0))).monospacedDigit()
+                } else {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(job.asset_id)
+                            .font(.headline)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 8)
+                        Status(job: job)
+                            .layoutPriority(1)
                     }
                 }
-                .font(.caption).foregroundStyle(.secondary)
-                if job.status == .running { ProgressView(value: job.progress) }
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(taskTitle(job.kind))
+                        Text(Date(timeIntervalSince1970: job.created_at), format: .dateTime.month().day().hour().minute())
+                        if job.status == .running {
+                            Text(job.progress, format: .percent.precision(.fractionLength(0)))
+                                .monospacedDigit()
+                        }
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                } else {
+                    HStack(spacing: 6) {
+                        Text(taskTitle(job.kind))
+                            .lineLimit(1)
+                        Text("·")
+                        Text(Date(timeIntervalSince1970: job.created_at), format: .dateTime.month().day().hour().minute())
+                            .lineLimit(1)
+                        if job.status == .running {
+                            Spacer(minLength: 4)
+                            Text(job.progress, format: .percent.precision(.fractionLength(0)))
+                                .monospacedDigit()
+                        }
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                }
+                if job.status == .running {
+                    ProgressView(value: job.progress)
+                        .padding(.top, 2)
+                }
             }
+        } icon: {
+            Image(systemName: icon)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
         }
-        .padding(.vertical, 7)
     }
 }

@@ -15,6 +15,7 @@ from hhtools.services._sqlite import initialize_sqlite_wal
 
 from .auth import token_digest
 from .models import (
+    MAX_HANDOFF_BYTES,
     Claim,
     ClaimResult,
     Credential,
@@ -108,6 +109,27 @@ class Store:
         if not path.exists():
             path.touch(mode=0o600, exist_ok=True)
         initialize_sqlite_wal(self._connect, _schema)
+        self._check_queued_contracts()
+
+    def _check_queued_contracts(self) -> None:
+        """A policy reload must not reinterpret pending work under a different schema."""
+        with self._write() as db:
+            rows = db.execute("SELECT * FROM remote_jobs WHERE status='queued'").fetchall()
+            for row in rows:
+                project = row["project"]
+                if self.settings.projects is not None and project not in self.settings.projects:
+                    continue
+                policy = self.settings.policy(project)
+                job = _view(row)
+                if job.plugin_digest == policy.plugin_digest(job.kind) and (
+                    not job.source
+                    or self._linked(project, job, _view(_get(db, project, job.source.job_id)))
+                ):
+                    continue
+                db.execute(
+                    "UPDATE remote_jobs SET status='failed',receipt=?,updated_at=? WHERE id=?",
+                    (json.dumps({"error_code": "CONTRACT_CHANGED"}), time.time(), job.id),
+                )
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.settings.database, timeout=5)
@@ -120,7 +142,9 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
-    def submit(self, user: Identity, key: str, spec: Submission) -> Job:
+    def preflight(self, user: Identity, spec: Submission) -> Submission:
+        from .capabilities import check_options
+
         policy = self.settings.policy(user.project)
         if not policy.allowed_assets(spec.kind, [spec.asset_id]):
             raise QueueError(403, "request outside project policy")
@@ -130,7 +154,46 @@ class Store:
                 spec = spec.model_copy(update={"options": options})
             if not policy.permits_solver(spec.options):
                 raise QueueError(403, "solver outside project policy")
-        request = json.dumps(spec.model_dump(), sort_keys=True, separators=(",", ":"))
+        try:
+            check_options(policy, spec)
+        except ValueError as exc:
+            raise QueueError(422, str(exc)) from None
+        if not spec.source and any(
+            edge.consumer == spec.kind and edge.asset_id == spec.asset_id for edge in policy.links
+        ):
+            raise QueueError(422, "linked asset requires a parent receipt")
+        if spec.source:
+            if not 0 < spec.source.artifact.size_bytes <= MAX_HANDOFF_BYTES:
+                raise QueueError(422, "invalid handoff size")
+            parent = self.get(user, spec.source.job_id)
+            if not self._linked(user.project, spec, parent):
+                raise QueueError(403, "artifact handoff not authorized")
+        return spec
+
+    def _linked(self, project: str, spec: Submission, parent: Job) -> bool:
+        policy = self.settings.policy(project)
+        return bool(
+            spec.source
+            and parent.status == "succeeded"
+            and parent.plugin_digest == policy.plugin_digest(parent.kind)
+            and policy.allowed_assets(parent.kind, [parent.asset_id])
+            and spec.source.artifact in parent.artifacts
+            and any(
+                link.producer == parent.kind
+                and link.artifact == spec.source.artifact.id
+                and link.consumer == spec.kind
+                and link.asset_id == spec.asset_id
+                for link in policy.links
+            )
+        )
+
+    def submit(self, user: Identity, key: str, spec: Submission) -> Job:
+        spec = self.preflight(user, spec)
+        policy = self.settings.policy(user.project)
+        data = spec.model_dump(exclude={"source"} if spec.source is None else set())
+        if spec.kind in policy.plugins:
+            data["plugin_digest"] = policy.plugins[spec.kind].digest()
+        request = json.dumps(data, sort_keys=True, separators=(",", ":"))
         with self._write() as db:
             row = db.execute(
                 "SELECT * FROM remote_jobs WHERE project=? AND idem_key=?", (user.project, key)
@@ -222,9 +285,25 @@ class Store:
             def eligible(row: sqlite3.Row) -> bool:
                 if row["asset_id"] not in pairs.get(row["kind"], set()):
                     return False
+                plugin = policy.plugins.get(row["kind"])
+                data = json.loads(row["request"])
+                pinned = data.pop("plugin_digest", None)
+                if (
+                    pinned != policy.plugin_digest(row["kind"])
+                    or pinned != request.manifests.get(row["kind"])
+                    or (plugin and not request.resource.startswith(plugin.resource + ":"))
+                ):
+                    return False
+                if bool(data.get("source")) != (row["asset_id"] in request.accepts_sources):
+                    return False
+                if data.get("source"):
+                    spec = Submission.model_validate(data)
+                    parent = _view(_get(db, worker.project, data["source"]["job_id"]))
+                    if not self._linked(worker.project, spec, parent):
+                        return False
                 if row["kind"] != "retarget":
                     return True
-                options = json.loads(row["request"])["options"]
+                options = data["options"]
                 return policy.permits_solver(options) and (
                     request.backends is None
                     or "backend" not in options

@@ -4,6 +4,8 @@ import WebRTC
 struct ReplayView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let client: RemoteClient
     var jobScene: String?
     var asset: String?
@@ -17,48 +19,23 @@ struct ReplayView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 24) {
-                    if let config {
-                        if let asset {
-                            Text(asset).font(.title2.bold()).lineLimit(2)
-                        } else if !config.scenes.isEmpty {
-                            Picker("场景", selection: $scene) {
-                                ForEach(config.scenes, id: \.self) { Text($0).tag($0) }
-                            }
-                            .pickerStyle(.menu).disabled(session.active)
-                        }
-                        if !scene.isEmpty {
-                            stage
-                            if let pose = session.pose { controls(pose) }
-                            if let error = session.error {
-                                Text(error).font(.subheadline).foregroundStyle(.red)
-                            }
-                            if session.active {
-                                Button(session.pose == nil ? "取消连接" : "断开连接") { disconnect() }
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Button("播放", systemImage: "play.fill") {
-                                    session.start(client: client, config: config, scene: scene)
-                                }
-                                .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
-                            }
-                        } else {
-                            ContentUnavailableView("暂无场景", systemImage: "play.rectangle")
-                        }
-                    } else if let message {
-                        ContentUnavailableView {
-                            Label(message, systemImage: "wifi.exclamationmark")
-                        } actions: {
-                            Button("重试") { retries += 1 }
-                        }
-                    } else { ProgressView() }
+            Group {
+                if let config {
+                    if !scene.isEmpty {
+                        replayContent(config)
+                    } else {
+                        ContentUnavailableView("暂无场景", systemImage: "play.rectangle")
+                    }
+                } else if let message {
+                    ContentUnavailableView {
+                        Label(message, systemImage: "wifi.exclamationmark")
+                    } actions: {
+                        Button("重试") { retries += 1 }
+                    }
+                } else {
+                    ProgressView()
                 }
-                .padding(20)
-                .frame(maxWidth: 900)
-                .frame(maxWidth: .infinity)
             }
-            .scrollBounceBehavior(.basedOnSize)
             .navigationTitle("动作回放")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -76,20 +53,26 @@ struct ReplayView: View {
                 let settings = try await client.scenes()
                 guard !Task.isCancelled, phase == .active else { return }
                 config = settings
-                scene = jobScene ?? settings.scenes.first ?? ""
+                scene = jobScene ?? settings.choices.first ?? ""
                 if jobScene != nil { session.start(client: client, config: settings, scene: scene) }
             } catch { message = errorMessage(error) }
         }
         // A suspended scene may skip a SwiftUI update. Stop synchronously on
         // the lifecycle notifications, before the system freezes rendering.
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            if session.pose != nil { disconnect() }
+            if session.pose != nil || session.appReady { disconnect() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             disconnect()
         }
         .onChange(of: phase) {
             if phase == .active && config == nil && message == nil { retries += 1 }
+        }
+        .onChange(of: touching) {
+            if !touching && pressed {
+                session.touch("reset", point: .zero, size: CGSize(width: 1, height: 1))
+                pressed = false
+            }
         }
         .onDisappear { disconnect() }
     }
@@ -100,24 +83,113 @@ struct ReplayView: View {
         session.stop()
     }
 
+    @ViewBuilder
+    private func replayContent(_ config: SceneConfig) -> some View {
+        let layout = verticalSizeClass == .compact
+            ? AnyLayout(HStackLayout(spacing: 0))
+            : AnyLayout(VStackLayout(spacing: 0))
+
+        layout {
+            stage
+                .frame(maxWidth: verticalSizeClass == .compact ? .infinity : 640)
+                .padding(.horizontal)
+                .padding(.top, 12)
+                .padding(.bottom, verticalSizeClass == .compact ? 12 : 0)
+            Form {
+                if asset != nil || !config.choices.isEmpty {
+                    Section {
+                        if let asset {
+                            Text(asset)
+                                .font(.headline)
+                                .textSelection(.enabled)
+                        } else {
+                            Picker("场景", selection: $scene) {
+                                ForEach(config.choices, id: \.self) {
+                                    Text($0.hasPrefix("app-") ? String($0.dropFirst(4)) : $0).tag($0)
+                                }
+                            }
+                            .disabled(session.active)
+                        }
+                    }
+                }
+                if let pose = session.pose {
+                    Section {
+                        controls(pose)
+                    }
+                }
+                Section {
+                    if session.active {
+                        Button(session.pose != nil || session.appReady ? "断开连接" : "取消连接", role: .destructive) {
+                            disconnect()
+                        }
+                    } else {
+                        Button("播放", systemImage: "play.fill") {
+                            session.start(client: client, config: config, scene: scene)
+                        }
+                    }
+                } footer: {
+                    if let error = session.error {
+                        Text(error)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+        }
+        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+    }
+
     private var stage: some View {
         Rectangle()
-            .fill(Color(.secondarySystemBackground))
+            .fill(Color(.secondarySystemGroupedBackground))
             .aspectRatio(16 / 9, contentMode: .fit)
             .overlay {
                 if let track = session.track {
                     VideoSurface(track: track)
                         .id(ObjectIdentifier(track))
-                        .contentShape(Rectangle())
-                        .gesture(orbit.simultaneously(with: pinch))
+                        .overlay {
+                            if session.appReady {
+                                GeometryReader { geometry in
+                                    Color.clear
+                                        .contentShape(Rectangle())
+                                        .gesture(applicationTouch(size: geometry.size))
+                                }
+                            } else {
+                                Color.clear
+                                    .contentShape(Rectangle())
+                                    .gesture(orbit.simultaneously(with: pinch))
+                            }
+                        }
                 } else if session.active {
                     ProgressView()
                 } else {
-                    Image(systemName: "figure.run").font(.system(size: 60)).foregroundStyle(.tertiary)
+                    Image(systemName: "figure.run")
+                        .font(.largeTitle)
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
                 }
             }
-            .clipShape(.rect(cornerRadius: 18))
+            .clipShape(.rect(cornerRadius: 10, style: .continuous))
             .accessibilityLabel("动作画面")
+    }
+
+    @GestureState private var touching = false
+    @State private var pressed = false
+
+    private func applicationTouch(size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .updating($touching) { _, state, _ in state = true }
+            .onChanged { event in
+                if !pressed {
+                    session.touch("down", point: event.startLocation, size: size)
+                    pressed = true
+                }
+                session.touch("move", point: event.location, size: size)
+            }
+            .onEnded { event in
+                session.touch("up", point: event.location, size: size)
+                pressed = false
+            }
     }
 
     private var orbit: some Gesture {
@@ -142,35 +214,71 @@ struct ReplayView: View {
             .onEnded { _ in initialZoom = nil }
     }
 
+    @ViewBuilder
     private func controls(_ pose: Pose) -> some View {
-        VStack(spacing: 15) {
-            HStack {
-                Button(pose.paused ? "播放" : "暂停", systemImage: pose.paused ? "play.fill" : "pause.fill") {
+        VStack(spacing: 8) {
+            HStack(spacing: 12) {
+                Button {
                     session.update(Control(paused: !pose.paused))
+                } label: {
+                    Image(systemName: pose.paused ? "play.fill" : "pause.fill")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .labelStyle(.iconOnly).frame(width: 44, height: 44)
-                Slider(value: Binding(get: { Double(pose.frame) }, set: { frame in
-                    session.update(Control(frame: Int(frame.rounded()), paused: true))
-                }), in: 0...Double(max(1, pose.frames - 1)), step: 1)
+                .buttonStyle(.borderless)
+                .accessibilityLabel(pose.paused ? "播放" : "暂停")
+                Slider(
+                    value: Binding(
+                        get: { Double(pose.frame) },
+                        set: { frame in
+                            session.update(Control(frame: Int(frame.rounded()), paused: true))
+                        }
+                    ),
+                    in: 0...Double(max(1, pose.frames - 1)),
+                    step: 1
+                )
                 .disabled(pose.frames == 1)
                 .accessibilityLabel("帧")
             }
-            HStack {
-                Text("\(pose.frame + 1) / \(pose.frames) 帧")
-                Spacer()
-                Text(String(format: "%.2f s", Double(pose.frame) / pose.fps))
-            }
-            .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-            HStack {
-                Image(systemName: "magnifyingglass").frame(width: 44).foregroundStyle(.secondary)
-                Slider(value: Binding(get: { pose.zoom }, set: { session.update(Control(zoom: $0)) }),
-                       in: 0.25...4, step: 0.05)
-                    .accessibilityLabel("缩放")
-                Button("重置视角", systemImage: "arrow.counterclockwise") {
-                    session.update(Control(azimuth: 115, elevation: -12, zoom: 1))
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(pose.frame + 1) / \(pose.frames) 帧")
+                    Text(String(format: "%.2f s", Double(pose.frame) / pose.fps))
                 }
-                .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(.secondary)
+            } else {
+                HStack {
+                    Text("\(pose.frame + 1) / \(pose.frames) 帧")
+                    Spacer()
+                    Text(String(format: "%.2f s", Double(pose.frame) / pose.fps))
+                }
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(.secondary)
             }
+        }
+        Slider(
+            value: Binding(
+                get: { pose.zoom },
+                set: { session.update(Control(zoom: $0)) }
+            ),
+            in: 0.25...4,
+            step: 0.05
+        ) {
+            Text("缩放")
+        } minimumValueLabel: {
+            Image(systemName: "minus.magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+        } maximumValueLabel: {
+            Image(systemName: "plus.magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+        }
+        .accessibilityLabel("缩放")
+        Button("重置视角", systemImage: "arrow.counterclockwise") {
+            session.update(Control(azimuth: 115, elevation: -12, zoom: 1))
         }
     }
 }

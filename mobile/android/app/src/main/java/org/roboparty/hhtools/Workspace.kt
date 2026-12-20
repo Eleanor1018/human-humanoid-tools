@@ -1,33 +1,30 @@
 package org.roboparty.hhtools
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ExitToApp
+import androidx.compose.material.icons.automirrored.outlined.List
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.automirrored.outlined.List
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -102,76 +99,226 @@ fun Workspace(model: WorkspaceModel, api: Remote, catalog: Catalog) {
         return
     }
 
-    Column {
-        Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
-            RoundAction(Icons.Outlined.Person, "账户") { account = true }
-            Text(catalog.project, Modifier.weight(1f).padding(horizontal = 8.dp),
-                color = Muted, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (catalog.tasks.isNotEmpty()) {
-                RoundAction(Icons.Outlined.Add, "新建任务", true, ::create)
-            }
-        }
-        Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 18.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Text("任务", fontWeight = FontWeight.Bold, fontSize = 34.sp, letterSpacing = (-0.6).sp)
-            Spacer(Modifier.weight(1f))
-            if (catalog.rtc) TextButton({ player = true }) {
-                Icon(Icons.Filled.PlayArrow, null, Modifier.size(19.dp))
-                Text("回放", fontSize = 16.sp)
-            }
-        }
-        if (loadingFailed) Retry { refresh++ }
-        val jobs = pageJobs
-        if (jobs == null && !loadingFailed) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(Modifier.size(27.dp), strokeWidth = 2.5.dp)
-            }
-        }
-        if (jobs != null) {
-            PullToRefreshBox(refreshing, onRefresh = { refreshing = true; refresh++ },
-                modifier = Modifier.weight(1f)) {
-                LazyColumn(Modifier.fillMaxSize(), state = scroll) {
-                    items(jobs.take(PAGE_SIZE), key = { it.id }) { item ->
-                        JobRow(item) { model.selected = item }
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+    val expandedFab by remember { derivedStateOf { scroll.firstVisibleItemIndex == 0 } }
+    val jobs = pageJobs
+    val hasPages = page > 0 || (jobs?.size ?: 0) > PAGE_SIZE
+
+    Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        contentWindowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout),
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("任务", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            text = catalog.project,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
-                    if (jobs.isEmpty()) item {
-                        Column(Modifier.fillParentMaxSize(1f).padding(bottom = 100.dp),
-                            verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(painterResource(R.drawable.tray), null, Modifier.size(50.dp), tint = Pale)
-                            Spacer(Modifier.height(12.dp))
-                            Text("暂无任务", color = Muted, fontSize = 17.sp)
-                            if (catalog.tasks.isNotEmpty()) {
-                                Spacer(Modifier.height(18.dp))
-                                Button(::create) { Text("新建任务") }
+                },
+                actions = {
+                    if (catalog.rtc) {
+                        TextButton(onClick = { player = true }) {
+                            Icon(
+                                Icons.Filled.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(ButtonDefaults.IconSize),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("回放")
+                        }
+                    }
+                    IconButton(onClick = { account = true }) {
+                        Icon(Icons.Outlined.AccountCircle, contentDescription = "账户")
+                    }
+                },
+                windowInsets = TopAppBarDefaults.windowInsets.union(
+                    WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)
+                ),
+                scrollBehavior = scrollBehavior,
+            )
+        },
+        floatingActionButton = {
+            if (catalog.tasks.isNotEmpty()) {
+                ExtendedFloatingActionButton(
+                    onClick = ::create,
+                    expanded = expandedFab,
+                    icon = {
+                        Icon(
+                            Icons.Outlined.Add,
+                            contentDescription = if (expandedFab) null else "新建任务",
+                        )
+                    },
+                    text = { Text("新建任务") },
+                )
+            }
+        },
+        bottomBar = {
+            if (hasPages) {
+                Surface(tonalElevation = 2.dp) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(
+                                WindowInsets.navigationBars.union(
+                                    WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)
+                                )
+                            )
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        TextButton(onClick = { model.page-- }, enabled = page > 0) { Text("上一页") }
+                        Text(
+                            text = "第 ${page + 1} 页",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        TextButton(
+                            onClick = { model.page++ },
+                            enabled = (jobs?.size ?: 0) > PAGE_SIZE,
+                        ) { Text("下一页") }
+                    }
+                }
+            }
+        },
+    ) { innerPadding ->
+        val layoutDirection = LocalLayoutDirection.current
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(
+                    top = innerPadding.calculateTopPadding(),
+                    start = innerPadding.calculateStartPadding(layoutDirection),
+                    end = innerPadding.calculateEndPadding(layoutDirection),
+                ),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (loadingFailed) {
+                Retry(
+                    retry = { refresh++ },
+                    modifier = Modifier
+                        .widthIn(max = 720.dp)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
+            if (jobs == null && !loadingFailed) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(bottom = innerPadding.calculateBottomPadding()),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator()
+                }
+            }
+            if (jobs != null) {
+                PullToRefreshBox(
+                    refreshing,
+                    onRefresh = { refreshing = true; refresh++ },
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        state = scroll,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        contentPadding = PaddingValues(
+                            bottom = innerPadding.calculateBottomPadding() +
+                                if (catalog.tasks.isNotEmpty()) 88.dp else 16.dp,
+                        ),
+                    ) {
+                        items(jobs.take(PAGE_SIZE), key = { it.id }) { item ->
+                            JobRow(item, Modifier.widthIn(max = 720.dp)) { model.selected = item }
+                        }
+                        if (jobs.isEmpty()) item {
+                            Column(
+                                modifier = Modifier
+                                    .fillParentMaxSize()
+                                    .padding(horizontal = 24.dp, vertical = 48.dp),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Icon(
+                                    painterResource(R.drawable.tray),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(48.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(12.dp))
+                                Text(
+                                    text = "暂无任务",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (catalog.tasks.isNotEmpty()) {
+                                    Spacer(Modifier.height(16.dp))
+                                    FilledTonalButton(onClick = ::create) {
+                                        Icon(
+                                            Icons.Outlined.Add,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(ButtonDefaults.IconSize),
+                                        )
+                                        Spacer(Modifier.width(ButtonDefaults.IconSpacing))
+                                        Text("新建任务")
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        if (page > 0 || (jobs?.size ?: 0) > PAGE_SIZE) Row(
-            Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            TextButton({ model.page-- }, enabled = page > 0) { Text("上一页") }
-            Text("第 ${page + 1} 页", color = Muted)
-            TextButton({ model.page++ }, enabled = (jobs?.size ?: 0) > PAGE_SIZE) { Text("下一页") }
-        }
     }
-    if (account) ModalBottomSheet(onDismissRequest = { account = false }, containerColor = Color.White) {
-        Column(Modifier.padding(horizontal = 22.dp).padding(bottom = 24.dp)) {
-            Text("账户", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(20.dp))
-            Group {
-                Fact("用户", catalog.subject)
-                DividerLine()
-                Fact("项目", catalog.project)
-                DividerLine()
-                Fact("服务器", api.origin)
-            }
-            Spacer(Modifier.height(16.dp))
-            TextButton({ model.signOut() }, Modifier.fillMaxWidth()) {
-                Text("退出登录", color = Red, fontSize = 17.sp)
+
+    if (account) {
+        ModalBottomSheet(onDismissRequest = { account = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(bottom = 24.dp),
+            ) {
+                Text(
+                    text = "账户",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+                )
+                DetailRow("用户", catalog.subject)
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
+                DetailRow("项目", catalog.project)
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
+                DetailRow("服务器", api.origin)
+                Spacer(Modifier.height(16.dp))
+                OutlinedButton(
+                    onClick = { model.signOut() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp)
+                        .heightIn(min = 48.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Outlined.ExitToApp,
+                        contentDescription = null,
+                        modifier = Modifier.size(ButtonDefaults.IconSize),
+                    )
+                    Spacer(Modifier.width(ButtonDefaults.IconSpacing))
+                    Text("退出登录")
+                }
             }
         }
     }
@@ -179,58 +326,111 @@ fun Workspace(model: WorkspaceModel, api: Remote, catalog: Catalog) {
 }
 
 @Composable
-fun Retry(retry: () -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("刷新失败", color = Red)
-        TextButton(retry) { Text("重试") }
+fun Retry(retry: () -> Unit, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "刷新失败",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(
+                onClick = retry,
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                ),
+            ) { Text("重试") }
+        }
     }
 }
 
 @Composable
 fun Status(job: RemoteJob) {
-    val (label, color) = when (job.status) {
-        "succeeded" -> "已完成" to Green
-        "queued" -> "排队中" to Muted
-        "running" -> "运行中" to Blue
-        "cancelling" -> "取消中" to Muted
-        "cancelled" -> "已取消" to Muted
-        "lost" -> "失联" to Red
-        "failed" -> "失败" to Red
-        else -> job.status to Muted
+    val scheme = MaterialTheme.colorScheme
+    val semantic = MaterialTheme.semanticColors
+    val (label, container, content) = when (job.status) {
+        "succeeded" -> Triple("已完成", semantic.successContainer, semantic.onSuccessContainer)
+        "queued" -> Triple("排队中", scheme.surfaceContainerHigh, scheme.onSurfaceVariant)
+        "running" -> Triple("运行中", scheme.primaryContainer, scheme.onPrimaryContainer)
+        "cancelling" -> Triple("取消中", scheme.surfaceContainerHigh, scheme.onSurfaceVariant)
+        "cancelled" -> Triple("已取消", scheme.surfaceContainerHigh, scheme.onSurfaceVariant)
+        "lost" -> Triple("失联", scheme.errorContainer, scheme.onErrorContainer)
+        "failed" -> Triple("失败", scheme.errorContainer, scheme.onErrorContainer)
+        else -> Triple(job.status, scheme.surfaceContainerHigh, scheme.onSurfaceVariant)
     }
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Box(Modifier.size(6.dp).background(color, CircleShape))
-        Text(label, fontSize = 13.sp, color = color)
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = container,
+        contentColor = content,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        )
     }
 }
 
 @Composable
-private fun JobRow(job: RemoteJob, select: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = select).padding(vertical = 17.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(46.dp).background(Fog, RoundedCornerShape(14.dp)), contentAlignment = Alignment.Center) {
-            if (job.kind == "retarget" || job.kind == "train") {
-                Icon(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.size(44.dp), tint = Ink)
-            } else {
-                val icon = when (job.kind) {
-                    "inspect" -> Icons.Outlined.Search
-                    "evaluate" -> Icons.Outlined.CheckCircle
-                    else -> Icons.AutoMirrored.Outlined.List
+private fun JobRow(job: RemoteJob, modifier: Modifier = Modifier, select: () -> Unit) {
+    Column(modifier.fillMaxWidth()) {
+        ListItem(
+            modifier = Modifier.clickable(onClick = select),
+            leadingContent = {
+                Surface(
+                    modifier = Modifier.size(40.dp),
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (job.kind == "retarget" || job.kind == "train") {
+                            Icon(
+                                painterResource(R.drawable.ic_launcher_foreground),
+                                contentDescription = null,
+                                modifier = Modifier.size(36.dp),
+                            )
+                        } else {
+                            val icon = when (job.kind) {
+                                "inspect" -> Icons.Outlined.Search
+                                "evaluate" -> Icons.Outlined.CheckCircle
+                                else -> Icons.AutoMirrored.Outlined.List
+                            }
+                            Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp))
+                        }
+                    }
                 }
-                Icon(icon, null, tint = Ink)
-            }
-        }
-        Spacer(Modifier.width(14.dp))
-        Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(job.asset, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, maxLines = 1,
-                overflow = TextOverflow.Ellipsis)
-            Text("${taskTitle(job.kind)} · ${date(job.created)}", color = Muted, fontSize = 13.sp,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (job.status == "running") LinearProgressIndicator({ job.progress },
-                Modifier.fillMaxWidth().height(3.dp), trackColor = Fog)
-        }
-        Status(job)
-        Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(20.dp), tint = Pale)
+            },
+            headlineContent = {
+                Text(job.asset, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            },
+            supportingContent = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "${taskTitle(job.kind)} · ${date(job.created)}",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (job.status == "running") {
+                        LinearProgressIndicator(
+                            progress = { job.progress },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            },
+            trailingContent = { Status(job) },
+        )
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     }
-    Box(Modifier.padding(start = 60.dp)) { DividerLine() }
 }

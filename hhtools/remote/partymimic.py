@@ -17,30 +17,13 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
 
-from .models import Name
+from .options import Evaluate as _Evaluate
+from .options import Train as _Train
 from .tasks import Invocation, TaskContext
 
 # b883605 MotionLib resamples before simulation, regardless of the source rate.
 _CONTROL_DT = 0.02
-
-
-class _Options(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
-    seed: int = Field(default=0, ge=0, le=2**31 - 1)
-
-
-class _Train(_Options):
-    iterations: int = Field(default=1500, ge=1, le=2**31 - 1)
-    num_envs: int = Field(default=2048, ge=1, le=2**20)
-    resume: Name | None = None
-    init: Name | None = None
-
-
-class _Evaluate(_Options):
-    checkpoint: Name
-    record: bool = False
 
 
 def _file(value: str | Path, suffix: str = "") -> Path:
