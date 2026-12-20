@@ -144,3 +144,17 @@ test("training and replay forms reject incomplete or out-of-range parameters", (
   form.set("backend", "custom");
   assert.deepEqual(readSubmission(form).options, { backend: "custom" });
 });
+
+test("an in-flight WebRTC offer can still be released after sign-out", async () => {
+  const signals: AbortSignal[] = [];
+  const client = createClient("cred", () => assert.fail(), async (_, init) => {
+    signals.push(init.signal);
+    return Response.json({});
+  });
+  await client.authorized(API + "/rtc/offer", { method: "POST" });
+  await client.authorized(API + "/jobs", { method: "POST" });
+  client.close();
+  await client.authorized(API + "/rtc/sessions/abc", { method: "DELETE", keepalive: true });
+  await client.authorized(API + "/rtc/offer", { method: "POST" });
+  assert.deepEqual(signals.map(signal => signal.aborted), [false, true, false, true]);
+});

@@ -117,7 +117,8 @@ export function createClient(token: string, onExpired: () => void, transport: Fe
     if (init.signal) signals.push(init.signal);
     // RTC cleanup may run as React removes the old workspace after sign-out.
     const releasing = init.method === "DELETE" && init.keepalive;
-    if (!releasing) signals.push(lifetime.signal);
+    const negotiating = input === API + "/rtc/offer" && init.method === "POST";
+    if (!releasing && (!negotiating || lifetime.signal.aborted)) signals.push(lifetime.signal);
     const response = await transport(input, {
       ...init, headers, cache: "no-store", mode: "same-origin", redirect: "error",
       signal: AbortSignal.any(signals),

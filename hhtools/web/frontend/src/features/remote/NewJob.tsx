@@ -1,71 +1,89 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
-import { Field, fieldClass } from "@/components/Field";
-import { Button } from "@/components/ui/button";
 import { ApiError } from "@/lib/api";
 import { useLocaleText } from "@/LocaleProvider";
 import {
-  allowsFrameLimit, readSubmission, type RemoteCatalog, type RemoteClient, type RemoteJob,
+  allowsFrameLimit,
+  readSubmission,
+  type RemoteCatalog,
+  type RemoteClient,
+  type RemoteJob,
+  type Submission,
 } from "./client";
+import { IconAlertCircle, IconSliders, IconX } from "./icons";
+import { kindName } from "./remoteUi";
+import "./forms-details.css";
 
-export function kindName(kind: string, t: ReturnType<typeof useLocaleText>) {
-  const names: Record<string, string> = {
-    inspect: t("Inspect", "检查"),
-    retarget: t("Retarget", "重映射"),
-    prepare: t("Prepare", "预处理"),
-    train: t("Train", "训练"),
-    evaluate: t("Evaluate", "评测"),
-  };
-  return Object.hasOwn(names, kind) ? names[kind] : kind;
-}
+export { kindName } from "./remoteUi";
 
-interface NewJobProps {
+export interface NewJobProps {
   catalog: RemoteCatalog;
   client: RemoteClient;
   onClose: () => void;
   onCreated: (job: RemoteJob) => void;
 }
 
-const inputClass = fieldClass + " min-h-10 max-sm:text-base";
-const identifier = "[A-Za-z0-9][A-Za-z0-9_.\\-]{0,127}";
+const IDENTIFIER_PATTERN = "[A-Za-z0-9][A-Za-z0-9_.\\-]{0,127}";
+const BUILTIN_KINDS = new Set(["inspect", "prepare", "retarget", "train", "evaluate"]);
 
 export function NewJob({ catalog, client, onCreated, onClose }: NewJobProps) {
   const t = useLocaleText();
   const dialog = useRef<HTMLDialogElement>(null);
-  const [kind, setKind] = useState(catalog.tasks.find((task) => task.assets.length)?.kind ?? "");
+  const mounted = useRef(true);
+  const pointerDownInside = useRef(false);
+
+  const [kind, setKind] = useState(
+    () => catalog.tasks.find((task) => task.assets.length > 0)?.kind ?? "",
+  );
+  const [backend, setBackend] = useState(() => catalog.backends?.[0] ?? "");
   const [busy, setBusy] = useState(false);
-  const [backend, setBackend] = useState(catalog.backends?.[0] ?? "");
   const [error, setError] = useState("");
+
   const assets = catalog.tasks.find((task) => task.kind === kind)?.assets ?? [];
+  const isCustomKind = Boolean(kind) && !BUILTIN_KINDS.has(kind);
+  const hasParameters =
+    kind === "retarget" || kind === "train" || kind === "evaluate" || isCustomKind;
 
   useEffect(() => {
-    const el = dialog.current!;
-    el.showModal();
-    return () => el.close();
+    mounted.current = true;
+    const el = dialog.current;
+    if (el && !el.open) el.showModal();
+    return () => {
+      mounted.current = false;
+      if (el?.open) el.close();
+    };
   }, []);
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (busy) return;
-    let submission;
+    let submission: Submission;
     try {
       submission = readSubmission(new FormData(e.currentTarget));
-    } catch {
-      setError(t("Enter a valid JSON object.", "请输入有效的 JSON 对象。"));
+    } catch (err) {
+      setError(
+        err instanceof RangeError
+          ? t("Invalid parameter", "参数格式无效")
+          : t("Invalid JSON object", "JSON 对象格式无效"),
+      );
       return;
     }
     setBusy(true);
     setError("");
     try {
-      onCreated(await client.submit(submission));
+      const job = await client.submit(submission);
+      if (mounted.current) onCreated(job);
     } catch (err) {
+      if (!mounted.current) return;
       setBusy(false);
       if (err instanceof ApiError && err.status < 500) {
-        setError(err.status === 429
-          ? t("Queue full. Retry when a slot opens.", "队列已满，请稍后重试。")
-          : t("Job rejected. Check the asset and options.", "任务被拒绝，请检查资产与参数。"));
+        setError(
+          err.status === 429
+            ? t("Queue full", "队列已满")
+            : t("Submission rejected", "提交被拒绝，请检查参数"),
+        );
       } else {
-        setError(t("No receipt. Retry with the same settings to recover this job.", "未收到回执。请保留原参数重试，以找回该任务。"));
+        setError(t("No response — retry unchanged", "未收到回执，保留参数重试"));
       }
     }
   }
@@ -73,95 +91,320 @@ export function NewJob({ catalog, client, onCreated, onClose }: NewJobProps) {
   return (
     <dialog
       ref={dialog}
-      aria-labelledby="new-job-title"
-      className="m-auto max-h-[90dvh] w-[min(420px,calc(100%-2rem))] overflow-auto rounded-lg border border-border-subtle bg-surface p-5 text-foreground shadow-xl backdrop:bg-black/30"
-      onCancel={(e) => { e.preventDefault(); if (!busy) onClose(); }}
+      aria-labelledby="rm-new-job-title"
+      aria-busy={busy || undefined}
+      className="rm-sheet"
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!busy) onClose();
+      }}
+      onPointerDown={(e) => {
+        pointerDownInside.current = e.target !== e.currentTarget;
+      }}
+      onClick={(e) => {
+        const startedInside = pointerDownInside.current;
+        pointerDownInside.current = false;
+        if (!startedInside && e.target === e.currentTarget && !busy) {
+          onClose();
+        }
+      }}
     >
-      <form className="grid gap-5" onSubmit={submit}>
-        <h2 id="new-job-title" className="text-lg font-semibold">{t("New job", "新建任务")}</h2>
-        <fieldset className="grid min-w-0 gap-4" disabled={busy}>
-          <Field label={t("Task", "任务类型")}>
-            <select
-              name="kind" required value={kind} className={inputClass}
-              onChange={(e) => { setKind(e.currentTarget.value); setError(""); }}
-            >
-              {catalog.tasks.map((task) => (
-                <option value={task.kind} key={task.kind} disabled={!task.assets.length}>
-                  {kindName(task.kind, t)}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field label={t("Asset", "资产")}>
-            <select name="asset" key={kind} required className={inputClass}>
-              {assets.map((id) => <option key={id} value={id}>{id}</option>)}
-            </select>
-          </Field>
-          {kind === "retarget" && (
-            <>
-              {!!catalog.backends?.length && (
-                <Field label={t("Backend", "重映射后端")}>
-                  <select
-                    name="backend" required value={backend} className={inputClass}
-                    onChange={(e) => setBackend(e.currentTarget.value)}
-                  >
-                    {catalog.backends.map((id) => <option key={id} value={id}>{id}</option>)}
-                  </select>
-                </Field>
-              )}
-              {allowsFrameLimit(backend) ? (
-                <Field label={t("Frame limit", "帧数上限")}>
-                  <input type="number" min={1} name="limit_frames" placeholder={t("All frames", "全部帧")} className={inputClass} />
-                </Field>
-              ) : (
-                <p className="text-xs text-muted-foreground">{t("This backend uses the full clip.", "该后端使用完整原片。")}</p>
-              )}
-            </>
-          )}
-          {kind === "train" && (
-            <>
-              <div className="grid grid-cols-2 gap-3">
-                <Field label={t("Iterations", "迭代轮数")}>
-                  <input className={inputClass} type="number" name="iterations" required max={2147483647} min={1} defaultValue={1500} />
-                </Field>
-                <Field label={t("Environments", "环境数")}>
-                  <input className={inputClass} type="number" name="num_envs" required max={1048576} min={1} defaultValue={2048} />
-                </Field>
+      <form className="rm-sheet-form" onSubmit={submit}>
+        <header className="rm-sheet-header">
+          <h2 id="rm-new-job-title" className="rm-sheet-title">
+            {t("New job", "新建任务")}
+          </h2>
+          <button
+            type="button"
+            className="rm-icon-btn rm-sheet-close"
+            disabled={busy}
+            onClick={onClose}
+            aria-label={t("Close", "关闭")}
+          >
+            <IconX size={16} />
+          </button>
+        </header>
+
+        <div className="rm-sheet-body">
+          <fieldset className="rm-sheet-fieldset" disabled={busy}>
+            <div className="rm-form-section">
+              <div className="rm-field">
+                <label htmlFor="rm-field-kind" className="rm-field-label">
+                  {t("Task", "任务类型")}
+                </label>
+                <select
+                  id="rm-field-kind"
+                  name="kind"
+                  required
+                  value={kind}
+                  className="rm-select"
+                  onChange={(e) => {
+                    setKind(e.currentTarget.value);
+                    setError("");
+                  }}
+                >
+                  {catalog.tasks.map((task) => (
+                    <option
+                      key={task.kind}
+                      value={task.kind}
+                      disabled={!task.assets.length}
+                    >
+                      {kindName(task.kind, t)}
+                    </option>
+                  ))}
+                </select>
               </div>
-              <Field label={t("Resume checkpoint ID (optional)", "续训检查点 ID（可选）")}>
-                <input className={inputClass} name="resume" pattern={identifier} autoComplete="off" />
-              </Field>
-            </>
-          )}
-          {kind === "evaluate" && (
-            <Field label={t("Checkpoint ID", "检查点 ID")}>
-              <input className={inputClass} name="checkpoint" required pattern={identifier} autoComplete="off" />
-            </Field>
-          )}
-          {(kind === "train" || kind === "evaluate") && (
-            <Field label={t("Seed", "随机种子")}>
-              <input className={inputClass} type="number" name="seed" required max={2147483647} min={0} defaultValue={0} />
-            </Field>
-          )}
-          {kind === "evaluate" && (
-            <label className="flex min-h-8 items-center gap-2 text-sm">
-              <input name="record" type="checkbox" className="size-4 accent-primary" />
-              {t("Record replay", "录制回放")}
-            </label>
-          )}
-          {!["inspect", "prepare", "retarget", "train", "evaluate"].includes(kind) && (
-            <Field label={t("Options (JSON)", "参数（JSON）")}>
-              <textarea key={kind} className={inputClass + " font-mono"} name="options" rows={5} defaultValue="{}" spellCheck={false} />
-            </Field>
-          )}
-        </fieldset>
-        {error && <p role="alert" className="text-sm text-danger">{error}</p>}
-        <div className="flex justify-end gap-2">
-          <Button className="min-h-10" disabled={busy} onClick={onClose}>{t("Cancel", "取消")}</Button>
-          <Button variant="primary" className="min-h-10" type="submit" disabled={busy || !assets.length}>
-            {busy ? t("Submitting…", "正在提交…") : t("Submit job", "提交任务")}
-          </Button>
+
+              <div className="rm-field">
+                <label htmlFor="rm-field-asset" className="rm-field-label">
+                  {t("Asset", "资产")}
+                </label>
+                <select
+                  id="rm-field-asset"
+                  name="asset"
+                  key={kind}
+                  required
+                  className="rm-select"
+                >
+                  {assets.map((id) => (
+                    <option key={id} value={id}>
+                      {id}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {hasParameters && (
+              <div key={kind} className="rm-form-section rm-form-section--divided">
+                <div className="rm-section-kicker">
+                  <IconSliders size={12} />
+                  <span>{t("Parameters", "参数")}</span>
+                </div>
+
+                {kind === "retarget" && (
+                  <>
+                    {!!catalog.backends?.length && (
+                      <div className="rm-field">
+                        <label htmlFor="rm-field-backend" className="rm-field-label">
+                          {t("Backend", "重映射后端")}
+                        </label>
+                        <select
+                          id="rm-field-backend"
+                          name="backend"
+                          required
+                          value={backend}
+                          className="rm-select"
+                          onChange={(e) => {
+                            setBackend(e.currentTarget.value);
+                            setError("");
+                          }}
+                        >
+                          {catalog.backends.map((id) => (
+                            <option key={id} value={id}>
+                              {id}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                    {allowsFrameLimit(backend) ? (
+                      <div className="rm-field">
+                        <label htmlFor="rm-field-limit-frames" className="rm-field-label">
+                          {t("Frame limit", "帧数上限")}
+                        </label>
+                        <input
+                          id="rm-field-limit-frames"
+                          type="number"
+                          min={1}
+                          name="limit_frames"
+                          inputMode="numeric"
+                          placeholder={t("All", "全部")}
+                          className="rm-input rm-input-num"
+                        />
+                      </div>
+                    ) : (
+                      <div className="rm-readonly-row">
+                        <span className="rm-field-label">
+                          {t("Frame limit", "帧数上限")}
+                        </span>
+                        <span className="rm-readonly-val">{t("Full", "完整")}</span>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {kind === "train" && (
+                  <>
+                    <div className="rm-form-grid-2">
+                      <div className="rm-field">
+                        <label htmlFor="rm-field-iterations" className="rm-field-label">
+                          {t("Iterations", "迭代轮数")}
+                        </label>
+                        <input
+                          id="rm-field-iterations"
+                          type="number"
+                          name="iterations"
+                          required
+                          min={1}
+                          max={2147483647}
+                          defaultValue={1500}
+                          inputMode="numeric"
+                          className="rm-input rm-input-num"
+                        />
+                      </div>
+                      <div className="rm-field">
+                        <label htmlFor="rm-field-num-envs" className="rm-field-label">
+                          {t("Environments", "环境数")}
+                        </label>
+                        <input
+                          id="rm-field-num-envs"
+                          type="number"
+                          name="num_envs"
+                          required
+                          min={1}
+                          max={1048576}
+                          defaultValue={2048}
+                          inputMode="numeric"
+                          className="rm-input rm-input-num"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="rm-field">
+                      <label htmlFor="rm-field-resume" className="rm-field-label">
+                        {t("Resume", "续训检查点")}
+                      </label>
+                      <input
+                        id="rm-field-resume"
+                        name="resume"
+                        pattern={IDENTIFIER_PATTERN}
+                        autoComplete="off"
+                        spellCheck={false}
+                        placeholder={t("Optional", "可选")}
+                        className="rm-input rm-input-mono"
+                      />
+                    </div>
+
+                    <div className="rm-field">
+                      <label htmlFor="rm-field-seed" className="rm-field-label">
+                        {t("Seed", "随机种子")}
+                      </label>
+                      <input
+                        id="rm-field-seed"
+                        type="number"
+                        name="seed"
+                        required
+                        min={0}
+                        max={2147483647}
+                        defaultValue={0}
+                        inputMode="numeric"
+                        className="rm-input rm-input-num"
+                      />
+                    </div>
+                  </>
+                )}
+
+                {kind === "evaluate" && (
+                  <>
+                    <div className="rm-field">
+                      <label htmlFor="rm-field-checkpoint" className="rm-field-label">
+                        {t("Checkpoint", "检查点")}
+                      </label>
+                      <input
+                        id="rm-field-checkpoint"
+                        name="checkpoint"
+                        required
+                        pattern={IDENTIFIER_PATTERN}
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="rm-input rm-input-mono"
+                      />
+                    </div>
+
+                    <div className="rm-field">
+                      <label htmlFor="rm-field-seed" className="rm-field-label">
+                        {t("Seed", "随机种子")}
+                      </label>
+                      <input
+                        id="rm-field-seed"
+                        type="number"
+                        name="seed"
+                        required
+                        min={0}
+                        max={2147483647}
+                        defaultValue={0}
+                        inputMode="numeric"
+                        className="rm-input rm-input-num"
+                      />
+                    </div>
+
+                    <label className="rm-switch-row">
+                      <span className="rm-switch-label">
+                        {t("Record replay", "录制回放")}
+                      </span>
+                      <span className="rm-switch">
+                        <input
+                          type="checkbox"
+                          name="record"
+                          className="rm-switch-input"
+                        />
+                        <span className="rm-switch-track" aria-hidden="true">
+                          <span className="rm-switch-thumb" />
+                        </span>
+                      </span>
+                    </label>
+                  </>
+                )}
+
+                {isCustomKind && (
+                  <div className="rm-field">
+                    <label htmlFor="rm-field-options" className="rm-field-label">
+                      {t("Options (JSON)", "参数 (JSON)")}
+                    </label>
+                    <textarea
+                      key={kind}
+                      id="rm-field-options"
+                      name="options"
+                      rows={5}
+                      defaultValue="{}"
+                      spellCheck={false}
+                      className="rm-textarea rm-input-mono"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </fieldset>
         </div>
+
+        {error && (
+          <div className="rm-sheet-alert-wrap">
+            <div role="alert" className="rm-alert rm-sheet-alert">
+              <IconAlertCircle size={15} className="rm-alert-icon" />
+              <span>{error}</span>
+            </div>
+          </div>
+        )}
+
+        <footer className="rm-sheet-footer">
+          <button
+            type="button"
+            className="rm-btn rm-btn-ghost"
+            disabled={busy}
+            onClick={onClose}
+          >
+            {t("Cancel", "取消")}
+          </button>
+          <button
+            type="submit"
+            className="rm-btn rm-btn-primary"
+            disabled={busy || !assets.length}
+          >
+            {busy && <span className="rm-spinner" aria-hidden="true" />}
+            <span>{busy ? t("Submitting…", "提交中…") : t("Submit", "提交")}</span>
+          </button>
+        </footer>
       </form>
     </dialog>
   );

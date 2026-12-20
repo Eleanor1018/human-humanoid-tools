@@ -109,13 +109,15 @@ export class RtcClient {
 
     await pc.setLocalDescription(await pc.createOffer());
     await gatherIce(pc, signal);
+    if (signal.aborted) return;
+    // Once submitted, collect even a late session ID so it can be released.
     const answer = await requestJson<RTCSessionDescriptionInit & { id: string }>(
       this.url + "/offer",
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ scene, type: "offer", sdp: pc.localDescription?.sdp }),
-        signal,
+        signal: AbortSignal.timeout(30000),
       },
       (input, init) => this.fetcher(String(input), init),
     );

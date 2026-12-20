@@ -1,24 +1,73 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 
-import { Field, fieldClass } from "@/components/Field";
-import { RefreshButton } from "@/components/RefreshButton";
-import { Button } from "@/components/ui/button";
 import { ApiError } from "@/lib/api";
 import { LocaleProvider, useLocale, useLocaleText } from "@/LocaleProvider";
 import { storedLocale, storeLocale, type WorkspaceLocale } from "@/localization";
 import {
-  API, PAGE, createClient, replayId, type RemoteCatalog, type RemoteClient, type RemoteJob,
+  API,
+  PAGE,
+  createClient,
+  replayId,
+  type RemoteCatalog,
+  type RemoteClient,
+  type RemoteJob,
 } from "./client";
-import { heading, JobDetails, JobSummary, panel, Status } from "./JobDetails";
-import { kindName, NewJob } from "./NewJob";
+import {
+  IconAlertCircle,
+  IconChevronLeft,
+  IconChevronRight,
+  IconCube,
+  IconEye,
+  IconEyeOff,
+  IconGlobe,
+  IconLock,
+  IconLogOut,
+  IconPlus,
+  IconRefresh,
+  IconSearch,
+  IconX,
+} from "./icons";
+import { JobDetails, JobSummary, Status } from "./JobDetails";
+import { NewJob } from "./NewJob";
+import {
+  formatShortTime,
+  jobMatchesFilter,
+  kindName,
+  type StatusFilter,
+} from "./remoteUi";
 import { RtcPlayer } from "./RtcPlayer";
 
 interface Session {
-  client: RemoteClient;
-  catalog: RemoteCatalog;
+  readonly client: RemoteClient;
+  readonly catalog: RemoteCatalog;
 }
 
-function Workbench({ client, catalog }: Session) {
+const DESKTOP_MEDIA = "(min-width: 860px)";
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return Boolean(target.closest("dialog"));
+}
+
+function Workbench({
+  client,
+  catalog,
+  toggleLocale,
+  onSignOut,
+}: Session & {
+  readonly toggleLocale: () => void;
+  readonly onSignOut: () => void;
+}) {
   const t = useLocaleText();
   const locale = useLocale();
   const [jobs, setJobs] = useState<RemoteJob[]>([]);
@@ -29,178 +78,611 @@ function Workbench({ client, catalog }: Session) {
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const [creating, setCreating] = useState(false);
-  const details = useRef<HTMLDivElement>(null);
+
+  // Local navigation & filter state
+  const [query, setQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [kindFilter, setKindFilter] = useState("all");
+  const [mobilePane, setMobilePane] = useState<"list" | "detail">("list");
+
+  const [preset, setPreset] = useState(false);
+  const [desktop, setDesktop] = useState(() => matchMedia(DESKTOP_MEDIA).matches);
+  useEffect(() => {
+    const media = matchMedia(DESKTOP_MEDIA);
+    const update = () => setDesktop(media.matches);
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+
+  const searchRef = useRef<HTMLInputElement>(null);
   const selectedId = selected?.id;
+  const currentSelection = useRef(selectedId);
+  currentSelection.current = selectedId;
   const canCreate = catalog.tasks.some((task) => task.assets.length > 0);
 
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
     let timer: number;
-    async function refresh() {
+    async function poll() {
       try {
         const result = await client.list(page, signal);
         const current = result.jobs.slice(0, PAGE);
-        // A busy project may push a selected run onto another page.
-        const active = selectedId
-          ? current.find((job) => job.id === selectedId) ?? await client.get(selectedId, signal)
-          : current[0];
         if (signal.aborted) return;
         setJobs(current);
-        setSelected(active);
         setMore(result.jobs.length > PAGE);
         setFailed(false);
+        const id = currentSelection.current;
+        const visible = id ? current.find((job) => job.id === id) : current[0];
+        if (!id || visible) {
+          setSelected(visible);
+        } else {
+          // A busy queue can move a selected run off the current page.
+          try {
+            const job = await client.get(id, signal);
+            if (!signal.aborted && currentSelection.current === id) setSelected(job);
+          } catch (error) {
+            if (signal.aborted || currentSelection.current !== id) return;
+            if (error instanceof ApiError && error.status === 404) setSelected(current[0]);
+            else setFailed(true);
+          }
+        }
       } catch {
         if (!signal.aborted) setFailed(true);
       } finally {
         if (!signal.aborted) {
           setLoading(false);
-          timer = window.setTimeout(refresh, document.hidden ? 15000 : 4000);
+          timer = window.setTimeout(poll, document.hidden ? 15000 : 4000);
         }
       }
     }
-    void refresh();
+    void poll();
     return () => {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [client, page, revision, selectedId]);
+  }, [client, page, revision]);
+
+  // Global search focus shortcut: Cmd/Ctrl+K or '/'
+  useEffect(() => {
+    function onKeyDown(e: globalThis.KeyboardEvent) {
+      if (creating) return;
+      const isCmdK = (e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k";
+      const isSlash = !e.metaKey && !e.ctrlKey && !e.altKey && e.key === "/" && !isTypingTarget(e.target);
+      if (!isCmdK && !isSlash) return;
+      if (isCmdK && e.target instanceof HTMLElement && e.target.closest("dialog")) return;
+      e.preventDefault();
+      if (!window.matchMedia(DESKTOP_MEDIA).matches) {
+        setMobilePane("list");
+        requestAnimationFrame(() => {
+          searchRef.current?.focus();
+          searchRef.current?.select();
+        });
+      } else {
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [creating]);
+
+  const availableKinds = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const task of catalog.tasks) {
+      if (!seen.has(task.kind)) {
+        seen.add(task.kind);
+        list.push(task.kind);
+      }
+    }
+    for (const job of jobs) {
+      if (!seen.has(job.kind)) {
+        seen.add(job.kind);
+        list.push(job.kind);
+      }
+    }
+    if (kindFilter !== "all" && !seen.has(kindFilter)) {
+      list.push(kindFilter);
+    }
+    return list;
+  }, [catalog.tasks, jobs, kindFilter]);
+
+  const visibleJobs = useMemo(
+    () => jobs.filter((job) => jobMatchesFilter(job, statusFilter, kindFilter, query, t)),
+    [jobs, statusFilter, kindFilter, query, t],
+  );
+
+  const hasFilter = query.trim().length > 0 || statusFilter !== "all" || kindFilter !== "all";
 
   function refresh() {
     setLoading(true);
     setRevision((r) => r + 1);
   }
 
+  function resetFilters() {
+    setQuery("");
+    setStatusFilter("all");
+    setKindFilter("all");
+  }
+
   function changePage(next: number) {
     setJobs([]);
+    setPreset(false);
     setSelected(undefined);
     setPage(next);
+    setMobilePane("list");
     refresh();
   }
 
   function select(job: RemoteJob) {
+    setPreset(false);
     setSelected(job);
-    if (window.matchMedia("(max-width: 767px)").matches) {
-      requestAnimationFrame(() => details.current?.scrollIntoView({ block: "start" }));
-    }
+    setMobilePane("detail");
   }
 
   function created(job: RemoteJob) {
     setCreating(false);
     setPage(0);
     setJobs((old) => [job, ...old.filter((entry) => entry.id !== job.id)].slice(0, PAGE));
-    select(job);
+    if (!jobMatchesFilter(job, statusFilter, kindFilter, query, t)) {
+      resetFilters();
+    }
+    setPreset(false);
+    setSelected(job);
+    setMobilePane("detail");
     refresh();
   }
 
+  function handleJobChanged(entry: RemoteJob) {
+    setSelected((current) => (current?.id === entry.id ? entry : current));
+    setJobs((list) => list.map((item) => (item.id === entry.id ? entry : item)));
+    refresh();
+  }
+
+  function handleListKeyDown(e: KeyboardEvent<HTMLUListElement>) {
+    if (!visibleJobs.length) return;
+    const rows = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>("[data-job-row]"));
+    if (!rows.length) return;
+    const active = document.activeElement;
+    const currentIndex = rows.findIndex((row) => row === active);
+    let nextIndex = -1;
+
+    switch (e.key) {
+      case "ArrowDown":
+        nextIndex = currentIndex < 0 ? 0 : Math.min(rows.length - 1, currentIndex + 1);
+        break;
+      case "ArrowUp":
+        nextIndex = currentIndex < 0 ? rows.length - 1 : Math.max(0, currentIndex - 1);
+        break;
+      case "Home":
+        nextIndex = 0;
+        break;
+      case "End":
+        nextIndex = rows.length - 1;
+        break;
+      default:
+        return;
+    }
+
+    e.preventDefault();
+    const targetRow = rows[nextIndex];
+    const targetJob = visibleJobs[nextIndex];
+    targetRow.focus();
+    targetRow.scrollIntoView({ block: "nearest" });
+    if (targetJob && window.matchMedia(DESKTOP_MEDIA).matches) {
+      setPreset(false);
+      setSelected(targetJob);
+    }
+  }
+
+  const statusOptions: readonly { readonly id: StatusFilter; readonly label: string }[] = [
+    { id: "all", label: t("All", "全部") },
+    { id: "active", label: t("Active", "进行中") },
+    { id: "done", label: t("Done", "已完成") },
+    { id: "issues", label: t("Issues", "异常") },
+  ];
+
+  const countText = hasFilter
+    ? `${visibleJobs.length} / ${jobs.length}`
+    : jobs.length === 1
+      ? t("1 job", "1 个任务")
+      : t(`${jobs.length} jobs`, `${jobs.length} 个任务`);
+
+  const jobScene = replayId(catalog, selected);
+  const showPlayer = catalog.rtc && (desktop || mobilePane === "detail")
+    && (jobScene || preset || (!loading && !selected));
+
   return (
-    <main className="mx-auto grid w-full max-w-[1280px] gap-3 px-3 py-3 sm:px-6">
-      <header className="flex min-w-0 items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
-          <h1 className="text-lg font-semibold wrap-anywhere">{catalog.project}</h1>
-          <p className="text-xs wrap-anywhere text-muted-foreground">{catalog.subject}</p>
-        </div>
-        <Button variant="primary" className="min-h-10 shrink-0 gap-2" disabled={!canCreate} onClick={() => setCreating(true)}>
-          <span aria-hidden className="text-lg leading-none">+</span>{t("New job", "新建任务")}
-        </Button>
-      </header>
-      {!canCreate && <p className="text-sm text-muted-foreground">{t("No tasks with assigned assets.", "没有已分配资产的任务。")}</p>}
-      <div className="grid min-w-0 items-start gap-3 md:gap-4 md:grid-cols-[minmax(280px,0.8fr)_minmax(0,1.35fr)]">
-        <section className={panel + " overflow-hidden"} aria-label={t("Jobs", "任务")}>
-          <div className="flex items-center justify-between gap-2 border-b border-border-subtle px-4 py-1.5">
-            <h2 className={heading}>{t("Jobs", "任务")}</h2>
-            <RefreshButton label={t("Refresh jobs", "刷新任务")} className="size-9" busy={loading} onClick={refresh} />
+    <div className="rm-workbench" data-mobile-pane={mobilePane}>
+      <aside className="rm-sidebar" aria-label={t("Jobs", "任务")}>
+        <header className="rm-sidebar-header">
+          <div className="rm-sidebar-identity">
+            <img width="29" height="29" alt="" src="./icons/hhtools-motion.svg" />
+            <div className="rm-project-meta">
+              <h1 className="rm-project-name" title={catalog.project}>{catalog.project}</h1>
+              {catalog.subject && (
+                <p className="rm-project-subject" title={catalog.subject}>{catalog.subject}</p>
+              )}
+            </div>
           </div>
-          {failed && (
-            <p role="alert" className="bg-warning-muted px-4 py-2 text-xs text-warning">
-              {t("Could not refresh. Retrying automatically.", "刷新失败，正在自动重试。")}
-            </p>
-          )}
-          {!jobs.length && !failed && (
-            <div className="grid min-h-36 place-items-center p-5 text-center text-sm text-muted-foreground">
-              {loading ? t("Loading jobs…", "正在加载任务…") : t("No jobs yet", "暂无任务")}
-            </div>
-          )}
-          <ul className="max-h-[20dvh] divide-y divide-border-subtle overflow-y-auto md:max-h-[calc(100dvh-250px)]">
-            {jobs.map((job) => (
-              <li key={job.id}>
-                <button
-                  type="button"
-                  className="grid w-full cursor-pointer gap-1.5 border-l-[3px] border-transparent px-4 py-2.5 text-left hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring aria-pressed:border-primary aria-pressed:bg-accent"
-                  aria-pressed={selectedId === job.id}
-                  onClick={() => select(job)}
-                >
-                  <div className="flex min-w-0 items-center justify-between gap-2">
-                    <span className="min-w-0 truncate text-sm font-medium">{kindName(job.kind, t)} · {job.asset_id}</span>
-                    <Status job={job} />
-                  </div>
-                  <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
-                    <span className="truncate">{new Date(job.created_at * 1000).toLocaleString(locale, {
-                      month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
-                    })}</span>
-                    <span className="truncate font-mono">{job.id.slice(0, 8)}</span>
-                  </div>
-                  {(job.status === "running" || job.status === "cancelling") && (
-                    <div className="flex items-center gap-2">
-                      <div className="h-1 flex-1 overflow-hidden rounded-full bg-border-subtle">
-                        <div className="h-full rounded-full bg-primary" style={{ width: job.progress * 100 + "%" }} />
-                      </div>
-                      <span className="text-xs text-primary tabular-nums">{Math.round(job.progress * 100)}%</span>
-                    </div>
-                  )}
-                </button>
-              </li>
-            ))}
-          </ul>
-          {(page > 0 || more) && (
-            <div className="flex items-center justify-between gap-2 border-t border-border-subtle p-2">
-              <Button disabled={!page || loading} onClick={() => changePage(page - 1)}>{t("Previous", "上一页")}</Button>
-              <span className="text-xs tabular-nums">{page + 1}</span>
-              <Button disabled={!more || loading} onClick={() => changePage(page + 1)}>{t("Next", "下一页")}</Button>
-            </div>
-          )}
-        </section>
-        <div ref={details} className={panel + " grid scroll-mt-2 divide-y divide-border-subtle empty:hidden"}>
-          {selected && <JobSummary job={selected} />}
-          {catalog.rtc && (
-            <section className="min-w-0 p-3 sm:p-4" aria-label={t("Motion preview", "动作预览")}>
-              <RtcPlayer
-                locale={locale}
-                fetcher={client.authorized}
-                baseUrl={API + "/rtc"}
-                jobScene={replayId(catalog, selected)}
-                jobLabel={selected?.asset_id}
-              />
-            </section>
-          )}
-          {selected && (
-            <JobDetails
-              key={selected.id}
-              job={selected}
-              client={client}
-              downloads={catalog.downloads ?? []}
-              onChanged={(entry) => {
-                setSelected((current) => current?.id === entry.id ? entry : current);
-                setJobs((list) => list.map((item) => item.id === entry.id ? entry : item));
-                refresh();
+          <div className="rm-sidebar-mobile-actions">
+            <button
+              type="button"
+              className="rm-icon-btn"
+              onClick={refresh}
+              aria-label={t("Refresh", "刷新")}
+              title={t("Refresh", "刷新")}
+            >
+              <IconRefresh size={16} className={loading ? "rm-spin" : undefined} />
+            </button>
+            <button
+              type="button"
+              className="rm-btn rm-btn-primary rm-new-btn"
+              disabled={!canCreate}
+              onClick={() => setCreating(true)}
+              aria-label={t("New job", "新建任务")}
+              title={t("New job", "新建任务")}
+            >
+              <IconPlus size={15} />
+              <span className="rm-btn-label">{t("New", "新建")}</span>
+            </button>
+            <button
+              type="button"
+              className="rm-btn rm-btn-ghost rm-locale-btn"
+              onClick={toggleLocale}
+              aria-label={t("Switch to Chinese", "切换到英文")}
+              title={t("中文", "EN")}
+            >
+              <IconGlobe size={15} className="rm-locale-icon" />
+              <span>{t("中文", "EN")}</span>
+            </button>
+            <button
+              type="button"
+              className="rm-icon-btn"
+              onClick={onSignOut}
+              aria-label={t("Sign out", "退出")}
+              title={t("Sign out", "退出")}
+            >
+              <IconLogOut size={16} />
+            </button>
+          </div>
+        </header>
+
+        <div className="rm-sidebar-controls">
+          <div className="rm-search-wrap">
+            <IconSearch size={14} className="rm-search-icon" />
+            <input
+              ref={searchRef}
+              type="search"
+              className="rm-search-input"
+              value={query}
+              onChange={(e) => setQuery(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && query) {
+                  e.preventDefault();
+                  setQuery("");
+                }
               }}
+              placeholder={t("Search", "搜索")}
+              aria-label={t("Search jobs", "搜索任务")}
+              autoComplete="off"
+              spellCheck={false}
             />
+            {query && (
+              <button
+                type="button"
+                className="rm-search-clear"
+                onClick={() => {
+                  setQuery("");
+                  searchRef.current?.focus();
+                }}
+                aria-label={t("Clear search", "清除搜索")}
+              >
+                <IconX size={11} />
+              </button>
+            )}
+          </div>
+
+          <div className="rm-segmented" role="group" aria-label={t("Status filter", "按状态筛选")}>
+            {statusOptions.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                className="rm-segment"
+                aria-pressed={statusFilter === option.id}
+                onClick={() => setStatusFilter(option.id)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+
+          {availableKinds.length > 1 && (
+            <select
+              className="rm-select rm-kind-select"
+              value={kindFilter}
+              onChange={(e) => setKindFilter(e.currentTarget.value)}
+              aria-label={t("Type filter", "按类型筛选")}
+            >
+              <option value="all">{t("All types", "全部类型")}</option>
+              {availableKinds.map((kind) => (
+                <option key={kind} value={kind}>
+                  {kindName(kind, t)}
+                </option>
+              ))}
+            </select>
           )}
         </div>
-      </div>
+
+        {failed && (
+          <div role="alert" className="rm-alert rm-alert--warn rm-sidebar-alert">
+            <span className="rm-sidebar-alert-text">
+              <IconAlertCircle size={15} />
+              <span>{t("Refresh failed", "刷新失败")}</span>
+            </span>
+            <button type="button" className="rm-btn rm-btn-ghost rm-sidebar-retry" onClick={refresh}>
+              {t("Retry", "重试")}
+            </button>
+          </div>
+        )}
+
+        <div className="rm-job-list-wrap">
+          {jobs.length === 0 ? (
+            !failed && (
+              <div className="rm-sidebar-empty">
+                {loading ? (
+                  <>
+                    <span className="rm-spinner" aria-hidden="true" />
+                    <span>{t("Loading…", "加载中…")}</span>
+                  </>
+                ) : (
+                  <>
+                    <span>{t("No jobs", "暂无任务")}</span>
+                    {catalog.rtc && (
+                      <button
+                        type="button"
+                        className="rm-btn rm-empty-replay-btn"
+                        onClick={() => setMobilePane("detail")}
+                      >
+                        <IconCube size={15} />
+                        <span>{t("Replay", "回放")}</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            )
+          ) : visibleJobs.length === 0 ? (
+            <div className="rm-sidebar-empty">
+              <span>{t("No matching jobs", "无匹配任务")}</span>
+              <button type="button" className="rm-btn rm-btn-ghost" onClick={resetFilters}>
+                {t("Reset", "重置")}
+              </button>
+            </div>
+          ) : (
+            <ul
+              className="rm-job-list"
+              aria-label={t("Job list", "任务列表")}
+              onKeyDown={handleListKeyDown}
+            >
+              {visibleJobs.map((job) => {
+                const isSelected = selectedId === job.id;
+                const activeRun = job.status === "running" || job.status === "cancelling";
+                const pct = Math.max(0, Math.min(100, job.progress * 100));
+                return (
+                  <li key={job.id}>
+                    <button
+                      type="button"
+                      data-job-row={job.id}
+                      className="rm-job-row"
+                      aria-current={isSelected ? "true" : undefined}
+                      aria-pressed={isSelected}
+                      onClick={() => select(job)}
+                    >
+                      <div className="rm-job-row-top">
+                        <span className="rm-job-title">
+                          {kindName(job.kind, t)} · {job.asset_id}
+                        </span>
+                        <Status job={job} compact />
+                      </div>
+                      <div className="rm-job-row-meta">
+                        <span className="rm-job-time">{formatShortTime(job.created_at, locale)}</span>
+                        <span className="rm-job-id">{job.id.slice(0, 8)}</span>
+                      </div>
+                      {activeRun && (
+                        <div className="rm-row-progress">
+                          <div className="rm-row-progress-track">
+                            <div
+                              className={
+                                job.status === "cancelling"
+                                  ? "rm-row-progress-fill rm-row-progress-fill--cancelling"
+                                  : "rm-row-progress-fill"
+                              }
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <span
+                            className={
+                              job.status === "cancelling"
+                                ? "rm-row-progress-pct rm-row-progress-pct--cancelling"
+                                : "rm-row-progress-pct"
+                            }
+                          >
+                            {Math.round(pct)}%
+                          </span>
+                        </div>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+
+        <footer className="rm-sidebar-footer">
+          <span className="rm-sidebar-count">{countText}</span>
+          {(page > 0 || more) && (
+            <div className="rm-pagination">
+              <button
+                type="button"
+                className="rm-icon-btn rm-page-btn"
+                disabled={page === 0 || loading}
+                onClick={() => changePage(page - 1)}
+                aria-label={t("Previous page", "上一页")}
+                title={t("Previous", "上一页")}
+              >
+                <IconChevronLeft size={15} />
+              </button>
+              <span className="rm-page-num" aria-label={t(`Page ${page + 1}`, `第 ${page + 1} 页`)}>
+                {page + 1}
+              </span>
+              <button
+                type="button"
+                className="rm-icon-btn rm-page-btn"
+                disabled={!more || loading}
+                onClick={() => changePage(page + 1)}
+                aria-label={t("Next page", "下一页")}
+                title={t("Next", "下一页")}
+              >
+                <IconChevronRight size={15} />
+              </button>
+            </div>
+          )}
+        </footer>
+      </aside>
+
+      <main className="rm-main">
+        <header className="rm-toolbar">
+          <div className="rm-toolbar-left">
+            <button
+              type="button"
+              className="rm-btn rm-btn-ghost rm-mobile-back"
+              onClick={() => setMobilePane("list")}
+            >
+              <IconChevronLeft size={17} />
+              <span>{t("Jobs", "任务")}</span>
+            </button>
+            <span className="rm-toolbar-title">HHTools</span>
+          </div>
+
+          <div className="rm-toolbar-actions">
+            {catalog.rtc && selected && !jobScene && (
+              <button
+                type="button"
+                className="rm-icon-btn"
+                onClick={() => setPreset(!preset)}
+                aria-label={t("Scenes", "场景")}
+                title={t("Scenes", "场景")}
+                aria-pressed={preset}
+              >
+                <IconCube size={17} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="rm-icon-btn"
+              onClick={refresh}
+              aria-label={t("Refresh", "刷新")}
+              title={t("Refresh", "刷新")}
+            >
+              <IconRefresh size={16} className={loading ? "rm-spin" : undefined} />
+            </button>
+
+            <button
+              type="button"
+              className="rm-btn rm-btn-primary rm-new-btn"
+              disabled={!canCreate}
+              onClick={() => setCreating(true)}
+              aria-label={t("New job", "新建任务")}
+              title={t("New job", "新建任务")}
+            >
+              <IconPlus size={15} />
+              <span className="rm-btn-label">{t("New", "新建")}</span>
+            </button>
+
+            <span className="rm-toolbar-sep" aria-hidden="true" />
+
+            <button
+              type="button"
+              className="rm-btn rm-btn-ghost rm-locale-btn"
+              onClick={toggleLocale}
+              aria-label={t("Switch to Chinese", "切换到英文")}
+              title={t("中文", "EN")}
+            >
+              <IconGlobe size={15} className="rm-locale-icon" />
+              <span>{t("中文", "EN")}</span>
+            </button>
+
+            <button
+              type="button"
+              className="rm-btn rm-btn-ghost rm-signout-btn"
+              onClick={onSignOut}
+              aria-label={t("Sign out", "退出")}
+              title={t("Sign out", "退出")}
+            >
+              <IconLogOut size={15} />
+              <span className="rm-btn-label">{t("Sign out", "退出")}</span>
+            </button>
+          </div>
+        </header>
+
+        <div className="rm-main-scroll">
+          <div className="rm-main-content">
+            {selected && <JobSummary job={selected} />}
+
+            {showPlayer && (
+              <section className="rm-stage-band" aria-label={t("Motion replay", "动作回放")}>
+                <RtcPlayer
+                  locale={locale}
+                  fetcher={client.authorized}
+                  baseUrl={API + "/rtc"}
+                  jobScene={jobScene}
+                  jobLabel={selected?.asset_id}
+                />
+              </section>
+            )}
+
+            {selected && (
+              <JobDetails
+                key={selected.id}
+                job={selected}
+                client={client}
+                downloads={catalog.downloads ?? []}
+                onChanged={handleJobChanged}
+              />
+            )}
+
+            {!selected && !catalog.rtc && (
+              <div className="rm-main-empty">
+                <p>{t("Select a job", "选择任务")}</p>
+              </div>
+            )}
+          </div>
+        </div>
+      </main>
+
       {creating && (
-        <NewJob catalog={catalog} client={client} onCreated={created} onClose={() => setCreating(false)} />
+        <NewJob
+          catalog={catalog}
+          client={client}
+          onCreated={created}
+          onClose={() => setCreating(false)}
+        />
       )}
-    </main>
+    </div>
   );
 }
 
-function WorkspaceShell({ toggleLocale }: { toggleLocale: () => void }) {
+function WorkspaceShell({ toggleLocale }: { readonly toggleLocale: () => void }) {
   const t = useLocaleText();
   const [session, setSession] = useState<Session>();
   const current = useRef<RemoteClient | null>(null);
   const [busy, setBusy] = useState(false);
+  const [showToken, setShowToken] = useState(false);
   const [error, setError] = useState<"credentials" | "network" | "expired">();
+
   useEffect(() => () => current.current?.close(), []);
 
   function signOut() {
@@ -208,6 +690,7 @@ function WorkspaceShell({ toggleLocale }: { toggleLocale: () => void }) {
     current.current = null;
     setSession(undefined);
     setError(undefined);
+    setShowToken(false);
   }
 
   async function signIn(e: FormEvent<HTMLFormElement>) {
@@ -216,7 +699,11 @@ function WorkspaceShell({ toggleLocale }: { toggleLocale: () => void }) {
     const form = e.currentTarget;
     const token = String(new FormData(form).get("token") || "").trim();
     form.reset();
-    if (!token) return;
+    setShowToken(false);
+    if (!/^[A-Za-z0-9_-]{32,256}$/.test(token)) {
+      setError("credentials");
+      return;
+    }
     setError(undefined);
     setBusy(true);
     const client = createClient(token, () => {
@@ -231,54 +718,118 @@ function WorkspaceShell({ toggleLocale }: { toggleLocale: () => void }) {
       if (current.current === client) setSession({ client, catalog });
     } catch (err) {
       client.close();
-      current.current = null;
-      setError(err instanceof ApiError && [401, 403].includes(err.status) ? "credentials" : "network");
+      if (current.current === client) current.current = null;
+      setError(
+        err instanceof ApiError && [401, 403].includes(err.status)
+          ? "credentials"
+          : "network",
+      );
     } finally {
       setBusy(false);
     }
   }
 
+  if (session) {
+    return (
+      <Workbench
+        client={session.client}
+        catalog={session.catalog}
+        toggleLocale={toggleLocale}
+        onSignOut={signOut}
+      />
+    );
+  }
+
+  const errorMessage =
+    error === "credentials"
+      ? t("Invalid token", "令牌无效")
+      : error === "expired"
+        ? t("Session expired", "会话已过期")
+        : error === "network"
+          ? t("Connection failed", "连接失败")
+          : null;
+
   return (
-    <div className="h-dvh overflow-y-auto bg-background text-sm text-foreground">
-      <header className="border-b border-border-subtle bg-surface">
-        <div className="mx-auto flex min-h-14 max-w-[1280px] items-center gap-2 px-3 sm:px-6">
-          <img className="size-6 object-contain" src="/hhtools-robot.svg" alt="" />
-          <span className="text-base font-bold">HHTOOLS</span>
-          <span className="border-l border-border pl-2 text-sm text-muted-foreground max-[365px]:sr-only">{t("Remote", "远程")}</span>
-          <div className="flex-1" />
-          <Button className="min-h-10 px-2" variant="ghost" onClick={toggleLocale}>{t("中文", "English")}</Button>
-          {session && <Button className="min-h-10" onClick={signOut}>{t("Sign out", "退出")}</Button>}
-        </div>
-      </header>
-      {session ? <Workbench {...session} /> : (
-        <main className="mx-auto flex min-h-[calc(85dvh-56px)] max-w-[430px] items-center px-4 py-10">
-          <form
-            onSubmit={signIn}
-            className={panel + " grid w-full gap-5 p-6 shadow-[0_4px_16px_rgba(2,18,46,0.04)] sm:p-8"}
-            autoComplete="off"
-          >
-            <h1 className="text-xl font-semibold">{t("Remote workspace", "远程工作台")}</h1>
-            <Field label={t("Access token", "访问令牌")}>
-              <input
-                className={fieldClass + " min-h-11 text-base"}
-                type="password" name="token" required disabled={busy}
-                autoComplete="off" spellCheck={false} autoCapitalize="none"
-              />
-            </Field>
-            {error && (
-              <p role="alert" className="text-sm text-danger">
-                {error === "credentials" ? t("Invalid or expired user token.", "用户令牌无效或已过期。")
-                  : error === "expired" ? t("Session expired. Sign in again.", "会话已过期，请重新登录。")
-                  : t("Unable to reach the workspace.", "无法连接工作台。")}
-              </p>
+    <div className="rm-login-page">
+      <div className="rm-login-topbar">
+        <button
+          type="button"
+          className="rm-btn rm-btn-ghost rm-locale-btn"
+          onClick={toggleLocale}
+          aria-label={t("Switch to Chinese", "切换到英文")}
+        >
+          <IconGlobe size={15} />
+          <span>{t("中文", "EN")}</span>
+        </button>
+      </div>
+
+      <main className="rm-login-main">
+        <div className="rm-login-stack">
+          <div className="rm-login-brand">
+            <img width="82" height="82" alt="" src="./icons/hhtools-motion.svg" />
+            <h1 className="rm-login-title">HHTools</h1>
+          </div>
+
+          <form className="rm-login-form" onSubmit={signIn} autoComplete="off">
+            <div className="rm-login-field">
+              <label className="rm-login-label" htmlFor="rm-token-input">
+                {t("Access token", "访问令牌")}
+              </label>
+              <div className="rm-token-wrap">
+                <IconLock size={15} className="rm-token-lead" />
+                <input
+                  id="rm-token-input"
+                  className="rm-input rm-token-input"
+                  type={showToken ? "text" : "password"}
+                  name="token"
+                  required
+                  disabled={busy}
+                  autoComplete="off"
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  className="rm-icon-btn rm-token-toggle"
+                  disabled={busy}
+                  onClick={() => setShowToken((visible) => !visible)}
+                  aria-label={
+                    showToken
+                      ? t("Hide token", "隐藏令牌")
+                      : t("Show token", "显示令牌")
+                  }
+                  aria-pressed={showToken}
+                >
+                  {showToken ? <IconEyeOff size={16} /> : <IconEye size={16} />}
+                </button>
+              </div>
+            </div>
+
+            {errorMessage && (
+              <div role="alert" className="rm-alert">
+                <IconAlertCircle size={16} />
+                <span>{errorMessage}</span>
+              </div>
             )}
-            <Button variant="primary" type="submit" disabled={busy} className="min-h-11 text-sm">
-              {busy ? t("Signing in…", "正在登录…") : t("Sign in", "登录")}
-            </Button>
-            <p className="text-xs text-muted-foreground">{t("Reloading or signing out clears your token.", "刷新页面或退出会清除令牌。")}</p>
+
+            <button
+              type="submit"
+              className="rm-btn rm-btn-primary rm-login-submit"
+              disabled={busy}
+            >
+              {busy ? (
+                <>
+                  <span className="rm-spinner" aria-hidden="true" />
+                  <span>{t("Signing in…", "登录中…")}</span>
+                </>
+              ) : (
+                t("Sign in", "登录")
+              )}
+            </button>
           </form>
-        </main>
-      )}
+        </div>
+      </main>
     </div>
   );
 }
@@ -287,12 +838,13 @@ export function RemoteWorkspace() {
   const [locale, setLocale] = useState<WorkspaceLocale>(() =>
     storedLocale(window.localStorage, navigator.languages),
   );
+
   useEffect(() => {
     document.documentElement.lang = locale;
   }, [locale]);
 
   function toggleLocale() {
-    const next = locale === "en" ? "zh-CN" : "en";
+    const next: WorkspaceLocale = locale === "en" ? "zh-CN" : "en";
     storeLocale(window.localStorage, next);
     setLocale(next);
   }
