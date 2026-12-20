@@ -154,6 +154,8 @@ manifest in the controller. Export only from trusted worker packages.
 
 - Each link names one allowed producer, output, consumer and input ID. Output
   format and input format must match. Robot-specific checks run on the worker.
+  The browser and native submission forms list independent assets only.
+  Use MCP or the HTTP API to supply a source receipt.
   Chaining is explicit. One successful job alone cannot trigger GPU training.
 - Every handoff requires a successful same-project job, the exact receipt,
   a positive size up to 128 MiB and an approved NPZ output. Workers must share
@@ -163,7 +165,8 @@ manifest in the controller. Export only from trusted worker packages.
 - Declare a task's `manifest` as a dictionary or a function of worker settings.
   It contains a version, resource, input format, outputs and an inline JSON
   Schema for options. Change the version when the implementation changes.
-  The digest covers this contract, not executable code. Install trusted packages
+  The digest covers only this contract. Changes to executable code alone
+  leave the digest unchanged. Install trusted packages
   from pinned sources. Legacy tasks without a manifest stay outside MCP.
 - A manifest-bearing worker can claim only matching jobs. A different worker
   version leaves the job queued for a compatible node. Restarting the single

@@ -158,9 +158,7 @@ class Store:
             check_options(policy, spec)
         except ValueError as exc:
             raise QueueError(422, str(exc)) from None
-        if not spec.source and any(
-            edge.consumer == spec.kind and edge.asset_id == spec.asset_id for edge in policy.links
-        ):
+        if not spec.source and spec.asset_id in policy.linked_assets(spec.kind):
             raise QueueError(422, "linked asset requires a parent receipt")
         if spec.source:
             if not 0 < spec.source.artifact.size_bytes <= MAX_HANDOFF_BYTES:

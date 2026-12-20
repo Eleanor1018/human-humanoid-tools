@@ -120,6 +120,9 @@ class ProjectPolicy(_Model):
     max_queued: int = Field(default=1024, ge=1)
     max_running: int | None = Field(default=None, ge=1)
 
+    def linked_assets(self, kind: str) -> set[str]:
+        return {link.asset_id for link in self.links if link.consumer == kind}
+
     def plugin_digest(self, kind: str) -> str | None:
         return self.plugins[kind].digest() if kind in self.plugins else None
 

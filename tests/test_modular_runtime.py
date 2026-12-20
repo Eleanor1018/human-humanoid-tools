@@ -82,6 +82,8 @@ def setup(tmp_path):
 def test_mcp_discovery_preflight_and_submit(tmp_path):
     _, user, _, other = setup(tmp_path)
     mcp = create_server(user)
+    assert user.get("catalog").json()["tasks"] == [{"kind": "retarget", "assets": ["a"]}]
+    assert other.get("catalog").json()["tasks"] == [{"kind": "clip_stats", "assets": ["verified"]}]
     assert other.get("capabilities").json()["links"] == []
 
     async def call():

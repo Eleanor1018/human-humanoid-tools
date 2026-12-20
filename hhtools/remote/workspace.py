@@ -94,10 +94,12 @@ def build_app(settings: Workspace) -> FastAPI:
             "replay": settings.rtc is not None and policy.replay_xml is not None,
             "downloads": policy.downloads,
             "backends": policy.backends,
+            # Native and browser forms can submit only stand-alone assets.
+            # MCP discovers receipt-bound inputs separately via /capabilities.
             "tasks": [
                 {"kind": kind, "assets": sorted(allowed)}
                 for kind, assets in policy.tasks.items()
-                if (allowed := policy.allowed_assets(kind, assets))
+                if (allowed := policy.allowed_assets(kind, assets) - policy.linked_assets(kind))
             ],
         }
 
