@@ -95,7 +95,7 @@ test("sign-out cancels pending work and expiry invalidates a session", async () 
 test("the server catalog controls artifact downloads and dynamic preview", async () => {
   let count = 0;
   const client = createClient("cred", () => assert.fail(), async (url) => {
-    if (url === API + "/catalog") return Response.json({ downloads: ["motion.npz"], replay: true });
+    if (url === API + "/catalog") return Response.json({ downloads: ["motion.npz"], rtc: true, replay: true });
     count++;
     assert.equal(url, API + "/jobs/run1/artifacts/motion.npz");
     return new Response("abc");
@@ -104,6 +104,7 @@ test("the server catalog controls artifact downloads and dynamic preview", async
   const motion = { id: "motion.npz", size_bytes: 3, sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" };
   const job = { id: "run1", artifacts: [motion], status: "succeeded" };
   assert.equal(replayId(catalog, job), "job-run1");
+  assert.equal(replayId({ ...catalog, rtc: false }, job), undefined);
   assert.equal(replayId({ ...catalog, replay: false }, job), undefined);
   assert.equal(replayId(catalog, { ...job, status: "running" }), undefined);
   await assert.rejects(client.download(job.id, { ...motion, id: "last.pt" }));
@@ -112,4 +113,34 @@ test("the server catalog controls artifact downloads and dynamic preview", async
   await assert.rejects(client.download(job.id, { ...motion, size_bytes: 999 }));
   await assert.rejects(client.download(job.id, { ...motion, sha256: "a".repeat(64) }));
   client.close();
+});
+
+test("training and replay forms reject incomplete or out-of-range parameters", () => {
+  const form = new FormData();
+  for (const [name, good, invalid] of [
+    ["kind", "train", []],
+    ["asset", "dance", ["", "../"]],
+    ["iterations", "1500", ["", "NaN", "1.2", "0", "2147483648"]],
+    ["num_envs", "2048", ["0", "1048577", "Infinity"]],
+    ["seed", "0", ["", "-1", "2147483648"]],
+    ["resume", "", [".hidden", "file/path"]],
+  ] as const) {
+    form.set(name, good);
+    if (!invalid.length) continue;
+    for (const bad of invalid) {
+      form.set(name, bad);
+      assert.throws(() => readSubmission(form), { name: "RangeError", message: name });
+    }
+    form.set(name, good);
+  }
+  assert.deepEqual(readSubmission(form).options, { iterations: 1500, num_envs: 2048, seed: 0 });
+  form.set("kind", "evaluate");
+  assert.throws(() => readSubmission(form), /checkpoint/);
+  form.set("checkpoint", "best-1.pt");
+  assert.equal(readSubmission(form).options.checkpoint, "best-1.pt");
+  form.set("kind", "retarget");
+  form.set("limit_frames", "-1");
+  assert.throws(() => readSubmission(form), /limit_frames/);
+  form.set("backend", "custom");
+  assert.deepEqual(readSubmission(form).options, { backend: "custom" });
 });

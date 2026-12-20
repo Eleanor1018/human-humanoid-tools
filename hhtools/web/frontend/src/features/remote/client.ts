@@ -46,8 +46,21 @@ export function allowsFrameLimit(backend: string) {
 
 export function readSubmission(form: FormData): Submission {
   const value = (key: string) => String(form.get(key) ?? "").trim();
+  const integer = (key: string, min: number, max = 2 ** 31 - 1) => {
+    const raw = value(key);
+    const n = Number(raw);
+    if (!raw || !Number.isSafeInteger(n) || n < min || n > max) {
+      throw new RangeError(key);
+    }
+    return n;
+  };
+  const identifier = (key: string) => {
+    const id = value(key);
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(id)) throw new RangeError(key);
+    return id;
+  };
   const kind = value("kind");
-  const asset_id = value("asset");
+  const asset_id = identifier("asset");
   const options: Record<string, unknown> = {};
   switch (kind) {
     case "inspect":
@@ -57,19 +70,19 @@ export function readSubmission(form: FormData): Submission {
       const backend = value("backend");
       if (backend) options.backend = backend;
       if (allowsFrameLimit(backend) && value("limit_frames")) {
-        options.limit_frames = Number(value("limit_frames"));
+        options.limit_frames = integer("limit_frames", 1, Number.MAX_SAFE_INTEGER);
       }
       break;
     }
     case "train":
-      options.iterations = Number(value("iterations"));
-      options.num_envs = Number(value("num_envs"));
-      options.seed = Number(value("seed"));
-      if (value("resume")) options.resume = value("resume");
+      options.iterations = integer("iterations", 1);
+      options.num_envs = integer("num_envs", 1, 2 ** 20);
+      options.seed = integer("seed", 0);
+      if (value("resume")) options.resume = identifier("resume");
       break;
     case "evaluate":
-      options.checkpoint = value("checkpoint");
-      options.seed = Number(value("seed"));
+      options.checkpoint = identifier("checkpoint");
+      options.seed = integer("seed", 0);
       options.record = form.has("record");
       break;
     default: {
@@ -84,7 +97,7 @@ export function readSubmission(form: FormData): Submission {
 }
 
 export function replayId(catalog: RemoteCatalog, job?: RemoteJob) {
-  if (catalog.replay && job?.status === "succeeded" && job.artifacts.some((a) => a.id === "motion.npz")) {
+  if (catalog.rtc && catalog.replay && job?.status === "succeeded" && job.artifacts.some((a) => a.id === "motion.npz")) {
     return "job-" + job.id;
   }
   return undefined;
